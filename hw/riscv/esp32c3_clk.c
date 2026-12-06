@@ -19,6 +19,12 @@
 #include "hw/qdev-properties.h"
 #include "hw/riscv/esp32c3_clk.h"
 #include "hw/riscv/esp32c3_clk_defs.h"
+#include "qemu/crc32c.h"
+#include "exec/address-spaces.h"
+
+/* RTC fast memory, as seen from the CPU */
+#define ESP32C3_RTC_FASTMEM_BASE 0x50000000
+#define ESP32C3_RTC_FASTMEM_SIZE 0x2000
 
 
 #define CLOCK_DEBUG      0
@@ -47,6 +53,29 @@ static uint32_t esp32c3_clock_get_ext_dev_enc_dec_ctrl(ESP32C3ClockState *s)
     return s->sys_ext_dev_enc_dec_ctrl;
 }
 
+/*
+ * domIOT: the CRC unit of the RTC fast memory. ESP-IDF starts it right before
+ * deep sleep and busy-waits for RTC_MEM_CRC_FINISH, so without it the chip
+ * never goes to sleep. ADDR and LEN count 32-bit words. The algorithm of the
+ * real hardware is not documented; any deterministic checksum works because
+ * the ROM computes it with this same unit when the chip wakes up.
+ */
+static void esp32c3_clock_rtc_mem_crc(ESP32C3ClockState *s)
+{
+    const uint32_t addr = FIELD_EX32(s->rtc_fastmem_config, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_ADDR) * 4;
+    uint32_t len = (FIELD_EX32(s->rtc_fastmem_config, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_LEN) + 1) * 4;
+    uint8_t buf[ESP32C3_RTC_FASTMEM_SIZE];
+
+    if (addr >= ESP32C3_RTC_FASTMEM_SIZE) {
+        s->rtc_fastmem_crc = 0;
+        return;
+    }
+    len = MIN(len, ESP32C3_RTC_FASTMEM_SIZE - addr);
+    address_space_read(&address_space_memory, ESP32C3_RTC_FASTMEM_BASE + addr,
+                       MEMTXATTRS_UNSPECIFIED, buf, len);
+    s->rtc_fastmem_crc = crc32c(0xffffffff, buf, len);
+}
+
 static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ESP32C3ClockState *s = ESP32C3_CLOCK(opaque);
@@ -67,6 +96,12 @@ static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
             break;
         case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
             r = s->sys_ext_dev_enc_dec_ctrl;
+            break;
+        case A_SYSTEM_RTC_FASTMEM_CONFIG:
+            r = s->rtc_fastmem_config;
+            break;
+        case A_SYSTEM_RTC_FASTMEM_CRC:
+            r = s->rtc_fastmem_crc;
             break;
         default:
 #if CLOCK_WARNING
@@ -91,6 +126,14 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
             break;
         case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
             s->sys_ext_dev_enc_dec_ctrl = value;
+            break;
+        case A_SYSTEM_RTC_FASTMEM_CONFIG:
+            /* The computation is instantaneous: FINISH is set as soon as START is */
+            s->rtc_fastmem_config = value & ~R_SYSTEM_RTC_FASTMEM_CONFIG_RTC_MEM_CRC_FINISH_MASK;
+            if (FIELD_EX32(value, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_START)) {
+                esp32c3_clock_rtc_mem_crc(s);
+                s->rtc_fastmem_config |= R_SYSTEM_RTC_FASTMEM_CONFIG_RTC_MEM_CRC_FINISH_MASK;
+            }
             break;
         default:
 #if CLOCK_WARNING

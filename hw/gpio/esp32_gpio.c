@@ -139,6 +139,9 @@ static void set_gpio(void *opaque, int n, int val) {
             s->gpio_acpu_int1 |= (1 << n1);
         }
     }
+    if (s->input_changed) {
+        s->input_changed(s->input_changed_opaque, n, val);
+    }
 }
 
 

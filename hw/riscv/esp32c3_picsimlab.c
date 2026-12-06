@@ -825,6 +825,10 @@ static void esp32c3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C3_SYSTIMER);
     object_initialize_child(OBJECT(machine), "spi1", &ms->spi1, TYPE_ESP32C3_SPI);
     object_initialize_child(OBJECT(machine), "rtccntl", &ms->rtccntl, TYPE_ESP32C3_RTC_CNTL);
+    /* domIOT: the RTC reads the wake-up pins and hears their changes during sleep */
+    ms->rtccntl.gpio = &ms->gpio.parent;
+    ms->gpio.parent.input_changed = esp32c3_rtc_cntl_gpio_changed;
+    ms->gpio.parent.input_changed_opaque = &ms->rtccntl;
     object_initialize_child(OBJECT(machine), "jtag", &ms->jtag, TYPE_ESP32C3_JTAG);
     object_initialize_child(OBJECT(machine), "rgb", &ms->rgb, TYPE_ESP_RGB);
     object_initialize_child(OBJECT(machine), "twai", &ms->twai, TYPE_ESP32C3_TWAI);
