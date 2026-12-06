@@ -32,7 +32,8 @@ class Machine:
         self.dir = tempfile.mkdtemp(prefix="domiot-")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
         cmd = [
-            qemu, "-M", "esp32c3-picsimlab", "-nographic",
+            # "mon:" matters: a plain stdio serial stays silent when stdin is not a tty
+            qemu, "-M", "esp32c3-picsimlab", "-display", "none", "-serial", "mon:stdio",
             "-icount", "shift=3,align=off,sleep=on",
             "-drive", f"file={flash},if=mtd,format=raw",
             "-drive", f"file={efuse},if=none,format=raw,id=efuse",
