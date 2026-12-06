@@ -71,6 +71,20 @@ access_point_info access_points[]={
 
 int nb_aps=sizeof(access_points)/sizeof(access_point_info);
 
+/* domIOT (phase 0): the first access point's SSID and channel can be set from
+ * the environment, so that unmodified firmware finds its own network. */
+static void __attribute__((constructor)) domiot_wifi_from_env(void)
+{
+    const char *ssid = getenv("DOMIOT_WIFI_SSID");
+    const char *chan = getenv("DOMIOT_WIFI_CHANNEL");
+    if (ssid && *ssid) {
+        access_points[0].ssid = ssid;
+    }
+    if (chan && atoi(chan) >= 1 && atoi(chan) <= 13) {
+        access_points[0].channel = atoi(chan);
+    }
+}
+
 /* The access points can be switched off, as a router is when it restarts: while
  * the property access-points-off is set, they send no beacons and answer
  * nothing, and a guest station joined to one is deauthenticated - a few times,
