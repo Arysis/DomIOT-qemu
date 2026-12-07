@@ -16,6 +16,10 @@ and checks:
                 DOMIOT_BROKER_START, shell commands; skipped otherwise).
   determinism   two closed runs (no access to the host, -seed, icount
                 sleep=off) print exactly the same bytes.
+  fast-idle     boot to the first deep sleep with and without fast idle: the same
+                serial lines, as DOMIOT_SERIAL events stamped with the virtual
+                clock and all before the STOP event; fast idle takes less real
+                time (the Wi-Fi scan no longer waits in real time).
 
 Usage: mailbox_sleep_test.py QEMU FLASH_BIN EFUSE_BIN [TEST...]
 Extra QEMU arguments can be given in DOMIOT_QEMU_ARGS.
@@ -40,7 +44,7 @@ MINUTE_NS = 60 * 10**9
 
 class Machine:
     def __init__(self, qemu, flash, efuse, sleep_mode="jump", pause_on_sleep=False,
-                 icount_sleep=True, network=True, seed=None, echo=True):
+                 icount_sleep=True, network=True, seed=None, echo=True, paused=False):
         self.dir = tempfile.mkdtemp(prefix="domiot-")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
         cmd = [
@@ -63,6 +67,8 @@ class Machine:
         cmd += ["-nic", nic if network else nic + ",restrict=on"]
         if seed is not None:
             cmd += ["-seed", str(seed)]
+        if paused:
+            cmd += ["-S"]
         # For example "-L dir" when the ROM files are not next to the binary
         cmd += shlex.split(os.environ.get("DOMIOT_QEMU_ARGS", ""))
         self.echo = echo
@@ -326,12 +332,63 @@ def test_determinism(qemu, flash, efuse):
     print(f"OK: two closed runs print the same {n} lines", flush=True)
 
 
+def _first_sleep(qemu, flash, efuse, fast_idle):
+    """Boot paused, set the domIOT options, run to the pause of the first deep sleep."""
+    m = Machine(qemu, flash, efuse, "jump", pause_on_sleep=True, paused=True, echo=False)
+    try:
+        gate = "/machine/timegate"
+        m.qmp_cmd("qom-set", path=gate, property="serial-events", value=True)
+        m.qmp_cmd("qom-set", path=gate, property="fast-idle", value=fast_idle)
+        started = time.monotonic()
+        m.resume()
+        lines = []
+        end = started + 120
+        while True:
+            assert time.monotonic() < end, "no deep sleep within 120 s"
+            try:
+                event = m.events.get(timeout=1)
+            except queue.Empty:
+                continue
+            if event["event"] == "STOP":
+                break
+            if event["event"] == "DOMIOT_SERIAL":
+                lines.append(event["data"])
+        real = time.monotonic() - started
+        now = m.clock()
+        assert m.rtc("sleep-state") == "deep-sleep", m.rtc("sleep-state")
+        # The same lines on the serial port itself (mon:stdio)
+        m.expect("[domiot] deep sleep", timeout=10)
+        printed = [line for line in m.output if line.startswith("[domiot]")]
+        sent = [e["line"] for e in lines if e["line"].startswith("[domiot]")]
+        assert sent == printed, f"events {sent} != serial {printed}"
+        stamps = [e["clock-ns"] for e in lines]
+        assert stamps == sorted(stamps), "DOMIOT_SERIAL events out of order"
+        assert stamps[-1] <= now, (stamps[-1], now)
+        assert all(e["eol"] for e in lines), [e for e in lines if not e["eol"]]
+        last = next(e for e in reversed(lines) if e["line"] == "[domiot] deep sleep")
+        return real, now, last["clock-ns"], sent
+    finally:
+        m.close()
+
+
+def test_fast_idle(qemu, flash, efuse):
+    slow_real, slow_now, slow_line, slow_sent = _first_sleep(qemu, flash, efuse, False)
+    fast_real, fast_now, fast_line, fast_sent = _first_sleep(qemu, flash, efuse, True)
+    assert fast_sent == slow_sent, f"{fast_sent} != {slow_sent}"
+    print(f"   real-time idle: asleep after {slow_now / 1e9:.3f} s virtual in {slow_real:.2f} s real")
+    print(f"   fast idle:      asleep after {fast_now / 1e9:.3f} s virtual in {fast_real:.2f} s real")
+    assert fast_real < slow_real, "fast idle was not faster"
+    print("OK: serial lines as stamped QMP events before STOP; fast idle "
+          f"x{slow_real / fast_real:.1f} faster to the first sleep", flush=True)
+
+
 TESTS = {
     "jump": test_jump,
     "orchestrated": test_orchestrated,
     "wait": test_wait,
     "lost-event": test_lost_event,
     "determinism": test_determinism,
+    "fast-idle": test_fast_idle,
 }
 
 

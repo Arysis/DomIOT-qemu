@@ -10,8 +10,16 @@
  * scenario event and never past it. With -icount the stop happens on the
  * exact instruction, also with "sleep=on": idle warps are clamped to the
  * gate, and the clock is held until the machine has really stopped. A deep
- * sleep skipped by the ESP32-C3 RTC also stops at the earliest gate. deadline-ns = -1 disarms the gate; "clock-ns" reads the
- * virtual clock.
+ * sleep skipped by the ESP32-C3 RTC also stops at the earliest gate.
+ * deadline-ns = -1 disarms the gate; "clock-ns" reads the virtual clock.
+ *
+ * "fast-idle" (off by default) and "net-quiet-ms" (250) choose how idle time
+ * passes with -icount sleep=on: at once while the guest's network is quiet,
+ * in real time while it talks to the host (system/cpu-timers.c).
+ * "net-activity-ns" reads the virtual clock at the guest's last network
+ * packet (-1 before the first): the time to give a message the guest sent.
+ * "serial-events" (off by default) sends every line the guest writes on a
+ * UART as a DOMIOT_SERIAL QMP event (hw/misc/domiot_serial.c).
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 or
@@ -27,6 +35,7 @@
 #include "sysemu/cpu-timers.h"
 #include "sysemu/runstate.h"
 #include "hw/misc/domiot_timegate.h"
+#include "hw/misc/domiot_serial.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(DomiotTimeGate, DOMIOT_TIMEGATE)
 
@@ -122,6 +131,57 @@ static void domiot_timegate_get_clock(Object *obj, Visitor *v, const char *name,
     visit_type_int64(v, name, &value, errp);
 }
 
+static bool domiot_timegate_get_fast_idle(Object *obj, Error **errp)
+{
+    return cpu_virtual_clock_fast_idle();
+}
+
+static void domiot_timegate_set_fast_idle(Object *obj, bool value, Error **errp)
+{
+    cpu_virtual_clock_set_fast_idle(value);
+}
+
+static void domiot_timegate_get_net_quiet(Object *obj, Visitor *v, const char *name,
+                                          void *opaque, Error **errp)
+{
+    int64_t value = cpu_virtual_clock_net_quiet_ms();
+
+    visit_type_int64(v, name, &value, errp);
+}
+
+static void domiot_timegate_set_net_quiet(Object *obj, Visitor *v, const char *name,
+                                          void *opaque, Error **errp)
+{
+    int64_t value;
+
+    if (!visit_type_int64(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 0) {
+        error_setg(errp, "net-quiet-ms must be 0 or more");
+        return;
+    }
+    cpu_virtual_clock_set_net_quiet_ms(value);
+}
+
+static void domiot_timegate_get_net_activity(Object *obj, Visitor *v, const char *name,
+                                             void *opaque, Error **errp)
+{
+    int64_t value = cpu_virtual_clock_last_net_activity();
+
+    visit_type_int64(v, name, &value, errp);
+}
+
+static bool domiot_timegate_get_serial_events(Object *obj, Error **errp)
+{
+    return domiot_serial_events();
+}
+
+static void domiot_timegate_set_serial_events(Object *obj, bool value, Error **errp)
+{
+    domiot_serial_set_events(value);
+}
+
 static void domiot_timegate_init(Object *obj)
 {
     DomiotTimeGate *g = DOMIOT_TIMEGATE(obj);
@@ -151,6 +211,23 @@ static void domiot_timegate_class_init(ObjectClass *oc, void *data)
                               domiot_timegate_get_fired, NULL, NULL, NULL);
     object_class_property_add(oc, "clock-ns", "int",
                               domiot_timegate_get_clock, NULL, NULL, NULL);
+    object_class_property_add_bool(oc, "fast-idle", domiot_timegate_get_fast_idle,
+                                   domiot_timegate_set_fast_idle);
+    object_class_property_set_description(oc, "fast-idle",
+        "With -icount sleep=on, idle time passes at once unless the network was "
+        "active in the last net-quiet-ms of real time");
+    object_class_property_add(oc, "net-quiet-ms", "int",
+                              domiot_timegate_get_net_quiet,
+                              domiot_timegate_set_net_quiet, NULL, NULL);
+    object_class_property_add(oc, "net-activity-ns", "int",
+                              domiot_timegate_get_net_activity, NULL, NULL, NULL);
+    object_class_property_set_description(oc, "net-activity-ns",
+        "Virtual clock (ns) at the guest's last network packet, -1 before the first");
+    object_class_property_add_bool(oc, "serial-events",
+                                   domiot_timegate_get_serial_events,
+                                   domiot_timegate_set_serial_events);
+    object_class_property_set_description(oc, "serial-events",
+        "Send each line written on a UART as a DOMIOT_SERIAL QMP event");
 }
 
 static const TypeInfo domiot_timegate_info = {

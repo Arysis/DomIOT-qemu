@@ -145,6 +145,79 @@ int64_t cpu_virtual_clock_limit(void)
     return virtual_clock_limit;
 }
 
+/*
+ * domIOT: fast idle. With "-icount sleep=on" an idle vCPU lets the virtual
+ * clock follow real time. That is right while the guest waits for a service
+ * on the host (an MQTT broker answers in real time), and a waste otherwise:
+ * a delay(), the FreeRTOS idle task between two ticks. With fast idle on,
+ * idle time passes at once, as with sleep=off, unless the guest's network
+ * (QEMU's user network) carried a packet in the last net_quiet_ns of real
+ * time. The orchestrator turns it on with the time gate's "fast-idle"
+ * property.
+ */
+static bool fast_idle;
+static int64_t net_quiet_ns = 250 * SCALE_MS;
+static int64_t last_net_activity = INT64_MIN / 2;     /* QEMU_CLOCK_REALTIME */
+static int64_t last_net_activity_vclock = -1;         /* QEMU_CLOCK_VIRTUAL */
+static QEMUTimer *net_quiet_timer;
+
+/*
+ * The network has just become quiet: look again at the idle vCPU, which may
+ * be in a real-time warp towards a far deadline (a tickless guest).
+ */
+static void net_quiet_cb(void *opaque)
+{
+    if (icount_enabled() && replay_mode == REPLAY_MODE_NONE) {
+        icount_start_warp_timer();
+    }
+}
+
+void cpu_virtual_clock_set_fast_idle(bool on)
+{
+    if (on && !net_quiet_timer) {
+        net_quiet_timer = timer_new_ns(QEMU_CLOCK_REALTIME, net_quiet_cb, NULL);
+    }
+    fast_idle = on;
+}
+
+bool cpu_virtual_clock_fast_idle(void)
+{
+    return fast_idle;
+}
+
+void cpu_virtual_clock_set_net_quiet_ms(int64_t ms)
+{
+    net_quiet_ns = ms * SCALE_MS;
+}
+
+int64_t cpu_virtual_clock_net_quiet_ms(void)
+{
+    return net_quiet_ns / SCALE_MS;
+}
+
+/* A packet to or from the guest's user network. Caller holds the BQL. */
+void cpu_virtual_clock_net_activity(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    qatomic_set_i64(&last_net_activity, now);
+    qatomic_set_i64(&last_net_activity_vclock, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    if (fast_idle && net_quiet_timer) {
+        timer_mod_ns(net_quiet_timer, now + net_quiet_ns + 1);
+    }
+}
+
+int64_t cpu_virtual_clock_last_net_activity(void)
+{
+    return qatomic_read_i64(&last_net_activity_vclock);
+}
+
+bool cpu_virtual_clock_idle_warps_now(void)
+{
+    return fast_idle && qemu_clock_get_ns(QEMU_CLOCK_REALTIME)
+                        - qatomic_read_i64(&last_net_activity) > net_quiet_ns;
+}
+
 void cpu_virtual_clock_hold(void)
 {
     virtual_clock_held = true;

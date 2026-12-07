@@ -360,7 +360,15 @@ void icount_start_warp_timer(void)
          * the vCPU isn't running any insns and thus doesn't advance the
          * QEMU_CLOCK_VIRTUAL.
          */
-        if (!icount_sleep) {
+        if (icount_sleep && cpu_virtual_clock_idle_warps_now()) {
+            /*
+             * domIOT fast idle (system/cpu-timers.c): the guest's network
+             * is quiet, nothing on the host is worth waiting for. Advance to
+             * the next QEMU_CLOCK_VIRTUAL event at once, as with sleep=off,
+             * forgetting a real-time warp started earlier.
+             */
+            cpu_virtual_clock_jump(deadline);
+        } else if (!icount_sleep) {
             /*
              * We never let VCPUs sleep in no sleep icount mode.
              * If there is a pending QEMU_CLOCK_VIRTUAL timer we just advance

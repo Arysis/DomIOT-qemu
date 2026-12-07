@@ -102,6 +102,15 @@ bool cpu_virtual_clock_is_held(void);
 /* domIOT: an icount idle warp never moves the clock past this time (-1: none) */
 void cpu_virtual_clock_set_limit(int64_t ns);
 int64_t cpu_virtual_clock_limit(void);
+/* domIOT: fast idle, see system/cpu-timers.c (BQL held) */
+void cpu_virtual_clock_set_fast_idle(bool on);
+bool cpu_virtual_clock_fast_idle(void);
+void cpu_virtual_clock_set_net_quiet_ms(int64_t ms);
+int64_t cpu_virtual_clock_net_quiet_ms(void);
+void cpu_virtual_clock_net_activity(void);
+/* QEMU_CLOCK_VIRTUAL at the guest's last network packet, -1 before the first */
+int64_t cpu_virtual_clock_last_net_activity(void);
+bool cpu_virtual_clock_idle_warps_now(void);
 
 void qemu_timer_notify_cb(void *opaque, QEMUClockType type);
 

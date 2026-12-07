@@ -1,0 +1,33 @@
+# -*- Mode: Python -*-
+# vim: filetype=python
+#
+# This work is licensed under the terms of the GNU GPL, version 2 or later.
+# See the COPYING file in the top-level directory.
+
+##
+# = domIOT
+##
+
+##
+# @DOMIOT_SERIAL:
+#
+# A line written by the guest on one of its UARTs, with the virtual
+# time at which it was written.  Emitted only while the "serial-events"
+# property of the domIOT time gate (/machine/timegate) is on.  A line
+# written before the machine stops always comes before the STOP event.
+#
+# @uart: number of the UART
+#
+# @clock-ns: QEMU_CLOCK_VIRTUAL, in ns, when the first byte of the
+#     line was written
+#
+# @line: the text, without its end of line
+#
+# @eol: false when the line is not finished (the machine stopped, or
+#     the line is too long): the rest comes in the next event of the
+#     same UART
+#
+# Since: 9.2
+##
+{ 'event': 'DOMIOT_SERIAL',
+  'data': { 'uart': 'int', 'clock-ns': 'int', 'line': 'str', 'eol': 'bool' } }
