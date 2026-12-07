@@ -176,12 +176,18 @@ def test_jump(qemu, flash, efuse):
             asked_us = int(line.split("sleep=", 1)[1].split()[0]) * 10**6
             m.expect("[domiot] deep sleep")
             line = m.expect("esp32c3_rtc_sleep deep sleep")
+            fell_asleep = time.monotonic()
             timer_us = int(line.split("timer=", 1)[1].split()[0])
             # The RTC alarm the firmware sets must match what it asked, to a few ms
             # (the 60 ppm calibration error made 6 h last 21601.29 s)
             error_ppm = (timer_us - asked_us) / asked_us * 1e6
             assert abs(timer_us - asked_us) < 5000, f"{timer_us} us for {asked_us}: {error_ppm:.1f} ppm"
             line = m.expect("esp32c3_rtc_wake cause=timer")
+            # Skipping 6 h must take no real time: a periodic timer that replays each
+            # missed period (the SYSTIMER tick did, 1000 per simulated second) costs
+            # about 27 s here
+            skipped_in = time.monotonic() - fell_asleep
+            assert skipped_in < 3.0, f"6 h of deep sleep took {skipped_in:.1f} s of real time"
             rtc_us = int(line.rsplit("rtc_time_us=", 1)[1])
             assert rtc_us - previous_us > 21500 * 10**6, f"slept only {rtc_us - previous_us} us"
             previous_us = rtc_us
@@ -191,7 +197,7 @@ def test_jump(qemu, flash, efuse):
             line = m.expect("[domiot] wifi=")
             assert line.endswith("wifi=fast"), line
             m.expect("[domiot] mqtt=ok")
-            print(f"   RTC alarm {timer_us} us for {asked_us} us asked ({error_ppm:+.2f} ppm)")
+            print(f"   RTC alarm {timer_us} us for {asked_us} us asked ({error_ppm:+.2f} ppm), skipped in {skipped_in:.2f} s")
         print("OK: two 6 h timer deep sleeps skipped on the virtual clock, alarm exact, "
               "fast Wi-Fi reconnection", flush=True)
     finally:
