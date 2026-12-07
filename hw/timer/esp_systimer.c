@@ -81,18 +81,23 @@ static void esp_systimer_notify(ESPSysTimerComp* comparator)
         /**
          * If the timer is periodic, we have to compensate the delay that may have been taken
          * by QEMU framework. Indeed, this timer may have been triggered too late (tenth of us)
-         * As such, compensate here by triggering the next timer earlier.
+         * As such, the next alarm is one period after the previous one, not after now.
+         *
+         * When the callback comes more than one period late (the host was suspended or
+         * stalled), re-arming one period after the previous alarm would fire once per
+         * missed period, back to back. Skip the missed periods instead, keeping the phase.
          */
-        const int64_t diff_ns = now - comparator->expire_time;
-        const int64_t target_ns = now + TICKS_TO_NS(comparator->period);
-        int64_t adjusted_target_ns = target_ns;
+        const int64_t period_ns = TICKS_TO_NS(comparator->period);
 
-        if (diff_ns < target_ns) {
-            adjusted_target_ns = target_ns - diff_ns;
+        if (period_ns > 0) {
+            int64_t next_ns = comparator->expire_time + period_ns;
+
+            if (next_ns <= now) {
+                next_ns += ((now - next_ns) / period_ns + 1) * period_ns;
+            }
+            comparator->expire_time = next_ns;
+            timer_mod_ns(&comparator->qtimer, next_ns);
         }
-
-        comparator->expire_time = adjusted_target_ns;
-        timer_mod_ns(&comparator->qtimer, adjusted_target_ns);
     }
 }
 
