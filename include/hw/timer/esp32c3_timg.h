@@ -34,7 +34,16 @@
  */
 #define ESP32C3_APB_CLK             80000000UL
 #define ESP32C3_XTAL_CLK            40000000UL
-#define ESP32C3_RC_SLOW_FREQ        136000
+/*
+ * RC_SLOW runs at about 136 kHz. domIOT: one of its periods is exactly 294 XTAL
+ * cycles (7350 ns, 136054 Hz), so that a calibration over any number of cycles is
+ * exact. With 136000 Hz the 10-cycle calibration that ESP-IDF runs before each
+ * sleep truncated 2941.18 XTAL cycles to 2941, and every timer sleep lasted
+ * 60 ppm too long (21601.29 s for 6 h).
+ */
+#define ESP32C3_RC_SLOW_XTAL_CYCLES 294
+#define ESP32C3_RC_SLOW_PERIOD_NS   (ESP32C3_RC_SLOW_XTAL_CYCLES * 1000000000ULL / ESP32C3_XTAL_CLK)
+#define ESP32C3_RC_SLOW_FREQ        (ESP32C3_XTAL_CLK / ESP32C3_RC_SLOW_XTAL_CYCLES)
 #define ESP32C3_RC_FAST_FREQ        17500000
 #define ESP32C3_RC_FAST_DIV_FREQ    (ESP32C3_RC_FAST_FREQ / 256)
 #define ESP32C3_XTAL32K_FREQ        32000

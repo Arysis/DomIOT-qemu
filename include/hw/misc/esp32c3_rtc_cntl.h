@@ -85,6 +85,8 @@ typedef struct ESP32C3RtcCntlState {
     int64_t wake_deadline_ns;
     QEMUTimer *wake_timer;
     VMChangeStateEntry *vm_state;
+    /* Copy of reason for the migration stream (an enum has no VMState field) */
+    uint32_t vmstate_reason;
     /* GPIO matrix, to read the levels of the pins that can wake the chip up */
     Esp32GpioState *gpio;
 } ESP32C3RtcCntlState;

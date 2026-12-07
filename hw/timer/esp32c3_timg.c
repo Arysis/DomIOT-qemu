@@ -112,7 +112,9 @@ static void esp32c3_timg_rtc_cali_update(ESP32C3TimgState *s, uint32_t value)
 
         /* Calculate how many clock cycle it would require to the XTAL_CLK to reach this count */
         /* 64-bit product: on Windows unsigned long is 32 bits and ESP32C3_XTAL_CLK * 1024 overflows */
-        const uint32_t xtal_count = muldiv64(max_count, ESP32C3_XTAL_CLK, freq);
+        const uint32_t xtal_count = clk == ESP32C3_TIMG_CALI_RC_SLOW_CLK
+            ? max_count * ESP32C3_RC_SLOW_XTAL_CYCLES  /* exact, see esp32c3_timg.h */
+            : muldiv64(max_count, ESP32C3_XTAL_CLK, freq);
 
         /* Save this count in the RTC Calibration register 1 */
         s->rtc.rtc_cali_cfg_result = xtal_count << R_TIMG_RTCCALICFG1_VALUE_SHIFT;

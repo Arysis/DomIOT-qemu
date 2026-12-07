@@ -17,7 +17,7 @@ permissions:
 
 env:
   # domIOT commit whose mailbox firmware is tested. Update it with the firmware.
-  DOMIOT_REF: 876dcde475ce05eec8eb68052618806c61316829
+  DOMIOT_REF: 004ffbfa05bd3f76119b2fdc5e24710d56417070
 
 jobs:
   firmware:
@@ -29,15 +29,15 @@ jobs:
       matrix:
         env: [esp32-c3, esp32-c3-arduino2, esp32-c3-arduino4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Arysis/domIOT
           ref: ${{ env.DOMIOT_REF }}
           path: domiot
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.platformio
           key: pio-${{ matrix.env }}-${{ hashFiles('domiot/examples/boite-aux-lettres/firmware/platformio.ini') }}
@@ -48,10 +48,10 @@ jobs:
           pio run -e ${{ matrix.env }}
           B=.pio/build/${{ matrix.env }}
           APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -n 1)
-          esptool --chip esp32c3 merge-bin -o flash.bin --fill-flash-size 4MB \
+          esptool --chip esp32c3 merge-bin -o flash.bin --pad-to-size 4MB \
             0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$APP0" 0x10000 $B/firmware.bin
           python ../../../tools/phase0/make_efuse_c3.py esp32c3.efuse
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: firmware-${{ matrix.env }}
           path: |
@@ -62,13 +62,13 @@ jobs:
     name: Build qemu-system-riscv32
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev \
             libgcrypt20-dev libslirp-dev python3-venv flex bison ccache
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
           key: ccache-${{ github.sha }}
@@ -81,7 +81,12 @@ jobs:
             --disable-werror --disable-docs --disable-gtk --disable-sdl --cc="ccache gcc"
           ninja qemu-system-riscv32
           mkdir ../emulator && cp qemu-system-riscv32 ../pc-bios/esp32c3-rom.bin ../emulator/
-      - uses: actions/upload-artifact@v4
+      - name: Register tests (qtest, no firmware)
+        run: |
+          python3 tests/domiot/rtc_registers_test.py build/qemu-system-riscv32
+        env:
+          DOMIOT_QEMU_ARGS: -L pc-bios
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: emulator
           path: emulator/
@@ -97,16 +102,16 @@ jobs:
       matrix:
         env: [esp32-c3, esp32-c3-arduino2, esp32-c3-arduino4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y libslirp0 libpixman-1-0 libgcrypt20 mosquitto
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: emulator
           path: emulator
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: firmware-${{ matrix.env }}
           path: fw

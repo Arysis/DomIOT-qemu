@@ -31,6 +31,7 @@
 #include "elf.h"
 #include "hw/misc/esp32c3_reg.h"
 #include "hw/misc/esp32c3_rtc_cntl.h"
+#include "qemu/main-loop.h"
 #include "hw/misc/domiot_timegate.h"
 #include "hw/misc/esp32c3_cache.h"
 #include "hw/char/esp32c3_uart.h"
@@ -319,9 +320,15 @@ void qemu_picsimlab_register_callbacks(void *arg)
     picsimlab_rmt_event = callbacks->picsimlab_rmt_event;
 }
 
+/*
+ * PICSimLab calls these from its own thread, and sometimes from a callback that
+ * QEMU runs with the big lock held. domIOT: take the lock only when this thread
+ * does not hold it yet, so that a pin change never races the emulated devices
+ * (an unconditional lock deadlocked in the callback case).
+ */
 void qemu_picsimlab_set_pin(int pin, int value)
 {
-    // qemu_mutex_lock_iothread ();
+    BQL_LOCK_GUARD();
     if (value)
     {
         qemu_irq_raise(pin_irq[pin]);
@@ -330,11 +337,11 @@ void qemu_picsimlab_set_pin(int pin, int value)
     {
         qemu_irq_lower(pin_irq[pin]);
     }
-    // qemu_mutex_unlock_iothread ();
 }
 
 void qemu_picsimlab_set_apin(int chn, int value)
 {
+    BQL_LOCK_GUARD();
     Esp32c3SarAdcState *s = ESP32C3_SARADC(&(global_s->saradc));
     s->ADC_values[chn] = value;
 }

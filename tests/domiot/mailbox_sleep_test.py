@@ -55,6 +55,8 @@ class Machine:
             "-global", "driver=misc.esp32c3.rtc_cntl,property=pause-on-sleep,"
                        f"value={'on' if pause_on_sleep else 'off'}",
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
+            # The RTC reports each sleep and wake-up as trace events (off by default)
+            "-trace", "esp32c3_rtc_*",
         ]
         nic = "user,model=esp32c3_wifi,net=192.168.4.0/24"
         # A closed run: DHCP works, the host (and its broker) cannot be reached
@@ -165,19 +167,33 @@ def test_jump(qemu, flash, efuse):
     m = Machine(qemu, flash, efuse, "jump")
     try:
         m.expect("[domiot] wake=demarrage")
+        assert m.expect("[domiot] wifi=").endswith("wifi=full")
+        m.expect("[domiot] discovery=ok")  # Home Assistant MQTT discovery, at start-up
         m.expect("[domiot] mqtt=ok")
         previous_us = 0
         for _ in range(2):
+            line = m.expect("[domiot] sleep=")
+            asked_us = int(line.split("sleep=", 1)[1].split()[0]) * 10**6
             m.expect("[domiot] deep sleep")
-            m.expect("domiot: deep sleep")
-            line = m.expect("domiot: wake cause=timer")
+            line = m.expect("esp32c3_rtc_sleep deep sleep")
+            timer_us = int(line.split("timer=", 1)[1].split()[0])
+            # The RTC alarm the firmware sets must match what it asked, to a few ms
+            # (the 60 ppm calibration error made 6 h last 21601.29 s)
+            error_ppm = (timer_us - asked_us) / asked_us * 1e6
+            assert abs(timer_us - asked_us) < 5000, f"{timer_us} us for {asked_us}: {error_ppm:.1f} ppm"
+            line = m.expect("esp32c3_rtc_wake cause=timer")
             rtc_us = int(line.rsplit("rtc_time_us=", 1)[1])
             assert rtc_us - previous_us > 21500 * 10**6, f"slept only {rtc_us - previous_us} us"
             previous_us = rtc_us
             m.expect("[domiot] wake=minuterie")
             m.expect("[domiot] event=batterie")
+            # Channel, access point and addresses kept in RTC memory: no scan, no DHCP
+            line = m.expect("[domiot] wifi=")
+            assert line.endswith("wifi=fast"), line
             m.expect("[domiot] mqtt=ok")
-        print("OK: two 6 h timer deep sleeps skipped on the virtual clock", flush=True)
+            print(f"   RTC alarm {timer_us} us for {asked_us} us asked ({error_ppm:+.2f} ppm)")
+        print("OK: two 6 h timer deep sleeps skipped on the virtual clock, alarm exact, "
+              "fast Wi-Fi reconnection", flush=True)
     finally:
         m.close()
 
@@ -209,7 +225,7 @@ def test_orchestrated(qemu, flash, efuse):
 
         # Mail drops in at that exact time; the flap stays open afterwards
         m.set_pin(PIN_FLAP, True)
-        m.expect(f"domiot: wake cause=gpio pins=0x{1 << PIN_FLAP:02x}")
+        m.expect(f"esp32c3_rtc_wake cause=gpio pins=0x{1 << PIN_FLAP:02x}")
         m.resume()
         m.expect("[domiot] wake=gpio")
         m.expect("[domiot] event=courrier")
@@ -236,13 +252,13 @@ def test_wait(qemu, flash, efuse):
     m = Machine(qemu, flash, efuse, "wait")
     try:
         m.expect("[domiot] wake=demarrage")
-        m.expect("domiot: deep sleep")
+        m.expect("esp32c3_rtc_sleep deep sleep")
         time.sleep(1)
         m.set_pin(PIN_FLAP, True)  # mail drops in: the flap closes the reed switch
-        m.expect(f"domiot: wake cause=gpio pins=0x{1 << PIN_FLAP:02x}")
+        m.expect(f"esp32c3_rtc_wake cause=gpio pins=0x{1 << PIN_FLAP:02x}")
         m.expect("[domiot] event=courrier")
         m.set_pin(PIN_FLAP, False)
-        m.expect("domiot: deep sleep")
+        m.expect("esp32c3_rtc_sleep deep sleep")
         print("OK: GPIO wake-up from a real-time deep sleep", flush=True)
     finally:
         m.close()
@@ -287,7 +303,7 @@ def _closed_run(qemu, flash, efuse):
     try:
         for _ in range(3):
             m.expect("[domiot] deep sleep", timeout=180)
-        m.expect("domiot: wake cause=timer", timeout=60)
+        m.expect("esp32c3_rtc_wake cause=timer", timeout=60)
         time.sleep(0.5)
         return list(m.output)
     finally:

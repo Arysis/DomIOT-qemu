@@ -24,6 +24,8 @@
 #include "sysemu/cpu-timers.h"
 #include "qapi/visitor.h"
 #include "hw/misc/domiot_timegate.h"
+#include "migration/vmstate.h"
+#include "trace.h"
 
 
 #define RTCCNTL_DEBUG     0
@@ -83,14 +85,15 @@ static int64_t esp32c3_rtc_now_ns(ESP32C3RtcCntlState *s)
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
+/* One RTC tick is one RC_SLOW period, a whole number of ns (esp32c3_timg.h) */
 static uint64_t esp32c3_rtc_ns_to_ticks(int64_t ns)
 {
-    return muldiv64(ns, ESP32C3_RC_SLOW_FREQ, NANOSECONDS_PER_SECOND);
+    return ns / ESP32C3_RC_SLOW_PERIOD_NS;
 }
 
 static int64_t esp32c3_rtc_ticks_to_ns(uint64_t ticks)
 {
-    return muldiv64(ticks, NANOSECONDS_PER_SECOND, ESP32C3_RC_SLOW_FREQ);
+    return ticks * ESP32C3_RC_SLOW_PERIOD_NS;
 }
 
 static bool esp32c3_rtc_jump_mode(ESP32C3RtcCntlState *s)
@@ -133,7 +136,8 @@ static uint32_t esp32c3_rtc_gpio_wake_pins(ESP32C3RtcCntlState *s)
 static int64_t esp32c3_rtc_timer_delay_ns(ESP32C3RtcCntlState *s)
 {
     const uint32_t ena = s->wakeup_state >> R_RTC_CNTL_RTC_WAKEUP_STATE_RTC_WAKEUP_ENA_SHIFT;
-    uint64_t target, now;
+    uint64_t target;
+    int64_t now_ns, target_ns;
 
     if (!(ena & ESP32C3_RTC_TIMER_TRIG_EN) ||
         !FIELD_EX32(s->slp_timer1, RTC_CNTL_RTC_SLP_TIMER1, RTC_MAIN_TIMER_ALARM_EN)) {
@@ -141,8 +145,11 @@ static int64_t esp32c3_rtc_timer_delay_ns(ESP32C3RtcCntlState *s)
     }
     target = ((uint64_t)FIELD_EX32(s->slp_timer1, RTC_CNTL_RTC_SLP_TIMER1, SLP_VAL_HI) << 32)
              | s->slp_timer0;
-    now = esp32c3_rtc_ns_to_ticks(esp32c3_rtc_now_ns(s));
-    return target > now ? esp32c3_rtc_ticks_to_ns(target - now) : 0;
+    /* The hardware fires when the counter reaches the target, that is at the
+     * start of tick `target`, not a whole number of ticks after now. */
+    now_ns = esp32c3_rtc_now_ns(s);
+    target_ns = esp32c3_rtc_ticks_to_ns(target);
+    return target_ns > now_ns ? target_ns - now_ns : 0;
 }
 
 static void esp32c3_rtc_wake(ESP32C3RtcCntlState *s, uint32_t cause, uint32_t pins)
@@ -158,9 +165,8 @@ static void esp32c3_rtc_wake(ESP32C3RtcCntlState *s, uint32_t cause, uint32_t pi
     s->gpio_wakeup = (s->gpio_wakeup & ~R_RTC_CNTL_RTC_CNTL_GPIO_WAKEUP_RTC_GPIO_WAKEUP_STATUS_MASK)
                      | pins;
     s->state0 &= ~R_RTC_CNTL_RTC_STATE0_SLEEP_EN_MASK;
-    fprintf(stderr, "domiot: wake cause=%s pins=0x%02x rtc_time_us=%" PRId64 "\n",
-            cause == ESP32C3_RTC_TIMER_TRIG_EN ? "timer" : "gpio", pins,
-            esp32c3_rtc_now_ns(s) / 1000);
+    trace_esp32c3_rtc_wake(cause == ESP32C3_RTC_TIMER_TRIG_EN ? "timer" : "gpio", pins,
+                           esp32c3_rtc_now_ns(s) / 1000);
 
     if (s->deep_sleep) {
         /* The digital core restarts; RTC registers and RTC memory are kept */
@@ -260,12 +266,15 @@ static void esp32c3_rtc_sleep_start(ESP32C3RtcCntlState *s)
     s->sleeping = true;
     s->deep_sleep = FIELD_EX32(s->dig_pwc, RTC_CNTL_DIG_PWC, DG_WRAP_PD_EN);
     s->wake_deadline_ns = delay < 0 ? -1 : esp32c3_rtc_now_ns(s) + delay;
-    fprintf(stderr, "domiot: %s sleep, timer=%s%" PRId64 " us, gpio wake-up high=0x%02x "
-            "low=0x%02x, mode=%s%s\n",
-            s->deep_sleep ? "deep" : "light", delay < 0 ? "off " : "", delay < 0 ? 0 : delay / 1000,
-            esp32c3_rtc_gpio_enabled(s, ESP32C3_RTC_GPIO_INT_HIGH_LEVEL),
-            esp32c3_rtc_gpio_enabled(s, ESP32C3_RTC_GPIO_INT_LOW_LEVEL),
-            esp32c3_rtc_jump_mode(s) ? "jump" : "wait", s->pause_on_sleep ? ", pause" : "");
+    trace_esp32c3_rtc_sleep(s->deep_sleep ? "deep" : "light", delay < 0 ? -1 : delay / 1000,
+                            esp32c3_rtc_gpio_enabled(s, ESP32C3_RTC_GPIO_INT_HIGH_LEVEL),
+                            esp32c3_rtc_gpio_enabled(s, ESP32C3_RTC_GPIO_INT_LOW_LEVEL),
+                            esp32c3_rtc_jump_mode(s) ? "jump" : "wait",
+                            s->pause_on_sleep ? ", pause" : "");
+    if (!s->deep_sleep) {
+        warn_report_once("domiot: light sleep is not supported yet: the digital GPIO "
+                         "wake-up is not emulated and it has no test");
+    }
 
     if (pins) {
         /* A wake-up pin is already at its level: the chip wakes up at once */
@@ -274,7 +283,7 @@ static void esp32c3_rtc_sleep_start(ESP32C3RtcCntlState *s)
     }
     if (delay < 0 && !(s->wakeup_state >> R_RTC_CNTL_RTC_WAKEUP_STATE_RTC_WAKEUP_ENA_SHIFT
                        & ESP32C3_RTC_GPIO_TRIG_EN)) {
-        fprintf(stderr, "domiot: no wake-up source, the chip sleeps forever\n");
+        trace_esp32c3_rtc_sleep_forever();
     }
     /* Halt the CPU until the alarm or a wake-up pin */
     if (current_cpu) {
@@ -577,6 +586,59 @@ static void esp32c3_rtc_cntl_init(Object *obj)
 }
 
 
+/*
+ * domIOT: the state of the RTC domain, for snapshots (savevm/loadvm) and migration.
+ * A sleep in progress, its alarm and the registers the firmware reads on wake-up
+ * survive; a snapshot taken while the machine is paused at a sleep resumes there.
+ */
+static int esp32c3_rtc_cntl_pre_save(void *opaque)
+{
+    ESP32C3RtcCntlState *s = opaque;
+
+    s->vmstate_reason = s->reason;
+    return 0;
+}
+
+static int esp32c3_rtc_cntl_post_load(void *opaque, int version_id)
+{
+    ESP32C3RtcCntlState *s = opaque;
+
+    s->reason = s->vmstate_reason;
+    return 0;
+}
+
+static const VMStateDescription esp32c3_rtc_cntl_vmstate = {
+    .name = "esp32c3.rtc_cntl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = esp32c3_rtc_cntl_pre_save,
+    .post_load = esp32c3_rtc_cntl_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(options0, ESP32C3RtcCntlState),
+        VMSTATE_UINT32_ARRAY(scratch_reg, ESP32C3RtcCntlState,
+                             ESP32C3_RTC_CNTL_SCRATCH_REG_COUNT),
+        VMSTATE_UINT32(vmstate_reason, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(slp_timer0, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(slp_timer1, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(state0, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(time_low0, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(time_high0, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(wakeup_state, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(slp_reject_conf, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(int_ena, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(int_raw, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(dig_pwc, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(wakeup_cause, ESP32C3RtcCntlState),
+        VMSTATE_UINT32(gpio_wakeup, ESP32C3RtcCntlState),
+        VMSTATE_BOOL(arm_on_resume, ESP32C3RtcCntlState),
+        VMSTATE_BOOL(sleeping, ESP32C3RtcCntlState),
+        VMSTATE_BOOL(deep_sleep, ESP32C3RtcCntlState),
+        VMSTATE_INT64(wake_deadline_ns, ESP32C3RtcCntlState),
+        VMSTATE_TIMER_PTR(wake_timer, ESP32C3RtcCntlState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static Property esp32c3_rtc_cntl_properties[] = {
     /* domIOT: "jump" (default) or "wait", see the sleep comment above.
      * -global driver=misc.esp32c3.rtc_cntl,property=sleep-mode,value=wait */
@@ -595,6 +657,7 @@ static void esp32c3_rtc_cntl_class_init(ObjectClass *klass, void *data)
 
     rc->phases.hold = esp32c3_rtc_cntl_reset_hold;
     dc->realize = esp32c3_rtc_cntl_realize;
+    dc->vmsd = &esp32c3_rtc_cntl_vmstate;
 }
 
 
