@@ -1,6 +1,8 @@
 # What this fork adds for domIOT
 
-This branch is the emulator used by [domIOT](https://github.com/Arysis/domIOT).
+This branch (`domiot/main`) is the emulator used by [domIOT](https://github.com/Arysis/domIOT).
+`picsimlab-esp32` is an exact copy of [lcgamboa's branch](https://github.com/lcgamboa/qemu/tree/picsimlab-esp32);
+our series is rebased on it when it moves. Pull requests target `domiot/main`.
 It adds to the `esp32c3-picsimlab` machine what a simulation of battery devices
 needs. Everything below is tested by `.github/workflows/domiot.yml`.
 
