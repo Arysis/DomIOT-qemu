@@ -8,7 +8,7 @@ name: domIOT
 
 on:
   push:
-    branches: ["domiot/**", picsimlab-esp32]
+    branches: ["domiot/**"]
   pull_request:
   workflow_dispatch:
 
