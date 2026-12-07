@@ -126,7 +126,10 @@ elif CHECK == "seed":
         q.close()
         time.sleep(1.5)  # the old code seeds with time(NULL), in seconds
     print("run 1:", runs[0], "\nrun 2:", runs[1])
-    result("same" if runs[0] == runs[1] else "different")
+    if not all(r and r[0] == "OK" for run in runs for r in run):
+        result("no-answer")  # qtest is not served: nothing to compare
+    else:
+        result("same" if runs[0] == runs[1] else "different")
 
 elif CHECK == "calibration":
     CFG, CFG1 = 0x6001F068, 0x6001F06C
