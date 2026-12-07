@@ -31,6 +31,7 @@
 #include "elf.h"
 #include "hw/misc/esp32c3_reg.h"
 #include "hw/misc/esp32c3_rtc_cntl.h"
+#include "hw/misc/domiot_timegate.h"
 #include "hw/misc/esp32c3_cache.h"
 #include "hw/char/esp32c3_uart.h"
 #include "hw/gpio/esp32c3_gpio.h"
@@ -822,6 +823,8 @@ static void esp32c3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C3_SYSTIMER);
     object_initialize_child(OBJECT(machine), "spi1", &ms->spi1, TYPE_ESP32C3_SPI);
     object_initialize_child(OBJECT(machine), "rtccntl", &ms->rtccntl, TYPE_ESP32C3_RTC_CNTL);
+    /* domIOT: the orchestrator pauses the machine at exact virtual times with it */
+    object_property_add_child(OBJECT(machine), "timegate", object_new(TYPE_DOMIOT_TIMEGATE));
     /* domIOT: the RTC reads the wake-up pins and hears their changes during sleep */
     ms->rtccntl.gpio = &ms->gpio.parent;
     ms->gpio.parent.input_changed = esp32c3_rtc_cntl_gpio_changed;

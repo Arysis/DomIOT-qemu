@@ -94,6 +94,9 @@ int64_t cpu_get_ticks(void);
  */
 int64_t cpu_get_clock(void);
 
+/* domIOT: advance QEMU_CLOCK_VIRTUAL at once by delta ns (BQL held) */
+void cpu_virtual_clock_jump(int64_t delta);
+
 void qemu_timer_notify_cb(void *opaque, QEMUClockType type);
 
 /* get/set VIRTUAL clock and VM elapsed ticks via the cpus accel interface */

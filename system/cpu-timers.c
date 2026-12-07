@@ -100,6 +100,30 @@ int64_t cpu_get_clock(void)
 }
 
 /*
+ * domIOT: advance QEMU_CLOCK_VIRTUAL at once by @delta ns, as if the machine
+ * had been idle for that long. Every device and timer sees the same jump, so
+ * there is still a single virtual clock; timers whose deadline is passed fire
+ * on their next run. Used to skip an ESP32-C3 deep sleep. Caller holds the BQL.
+ */
+void cpu_virtual_clock_jump(int64_t delta)
+{
+    if (delta <= 0) {
+        return;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    if (icount_enabled()) {
+        qatomic_set_i64(&timers_state.qemu_icount_bias,
+                        timers_state.qemu_icount_bias + delta);
+    } else {
+        timers_state.cpu_clock_offset += delta;
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+}
+
+/*
  * enable cpu_get_ticks()
  * Caller must hold BQL which serves as mutex for vm_clock_seqlock.
  */

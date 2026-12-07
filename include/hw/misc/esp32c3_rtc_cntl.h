@@ -73,13 +73,18 @@ typedef struct ESP32C3RtcCntlState {
     uint32_t dig_pwc;
     uint32_t wakeup_cause;
     uint32_t gpio_wakeup;
-    /* Time slept in "jump" mode, added to the virtual clock to give RTC time */
-    int64_t sleep_offset_ns;
     /* "jump" (default) skips sleep time at once, "wait" lets the virtual clock run */
     char *sleep_mode;
+    /* Pause the machine as the chip falls asleep, for the orchestrator */
+    bool pause_on_sleep;
+    bool arm_on_resume;
+    bool jump_warned;
     bool sleeping;
     bool deep_sleep;
+    /* RTC alarm on QEMU_CLOCK_VIRTUAL in ns, -1 when the timer cannot wake the chip */
+    int64_t wake_deadline_ns;
     QEMUTimer *wake_timer;
+    VMChangeStateEntry *vm_state;
     /* GPIO matrix, to read the levels of the pins that can wake the chip up */
     Esp32GpioState *gpio;
 } ESP32C3RtcCntlState;
