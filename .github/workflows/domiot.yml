@@ -1,7 +1,10 @@
 name: domIOT
 
-# Builds the ESP32-C3 emulator and runs the domIOT end-to-end tests with the
-# mailbox firmware of https://github.com/Arysis/domIOT.
+# Builds the ESP32-C3 emulator once and runs the domIOT end-to-end sleep tests
+# with the mailbox firmware of https://github.com/Arysis/domIOT, built for each
+# supported Arduino / ESP-IDF version (compatibility policy of domIOT,
+# docs/compatibility.md). The reference build must pass; the others are
+# reported without blocking until they have passed once.
 
 on:
   push:
@@ -12,14 +15,24 @@ on:
 permissions:
   contents: read
 
+env:
+  # domIOT commit whose mailbox firmware is tested. Update it with the firmware.
+  DOMIOT_REF: 876dcde475ce05eec8eb68052618806c61316829
+
 jobs:
   firmware:
-    name: Mailbox firmware
+    name: Mailbox firmware (${{ matrix.env }})
     runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.env != 'esp32-c3' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [esp32-c3, esp32-c3-arduino2, esp32-c3-arduino4]
     steps:
       - uses: actions/checkout@v4
         with:
           repository: Arysis/domIOT
+          ref: ${{ env.DOMIOT_REF }}
           path: domiot
       - uses: actions/setup-python@v5
         with:
@@ -27,27 +40,26 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.platformio
-          key: pio-${{ hashFiles('domiot/examples/boite-aux-lettres/firmware/platformio.ini') }}
-      - run: pip install platformio esptool
+          key: pio-${{ matrix.env }}-${{ hashFiles('domiot/examples/boite-aux-lettres/firmware/platformio.ini') }}
+      - run: pip install platformio==6.2.0 esptool==5.7.0
       - name: Build
         working-directory: domiot/examples/boite-aux-lettres/firmware
         run: |
-          pio run
-          B=.pio/build/esp32-c3
+          pio run -e ${{ matrix.env }}
+          B=.pio/build/${{ matrix.env }}
           APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -n 1)
           esptool --chip esp32c3 merge-bin -o flash.bin --fill-flash-size 4MB \
             0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$APP0" 0x10000 $B/firmware.bin
           python ../../../tools/phase0/make_efuse_c3.py esp32c3.efuse
       - uses: actions/upload-artifact@v4
         with:
-          name: mailbox-firmware
+          name: firmware-${{ matrix.env }}
           path: |
             domiot/examples/boite-aux-lettres/firmware/flash.bin
             domiot/examples/boite-aux-lettres/firmware/esp32c3.efuse
 
   qemu:
-    name: Build qemu-system-riscv32 and run the sleep tests
-    needs: firmware
+    name: Build qemu-system-riscv32
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +67,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev \
-            libgcrypt20-dev libslirp-dev python3-venv flex bison ccache mosquitto
+            libgcrypt20-dev libslirp-dev python3-venv flex bison ccache
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
@@ -68,12 +80,43 @@ jobs:
           ../configure --target-list=riscv32-softmmu --enable-gcrypt --enable-slirp \
             --disable-werror --disable-docs --disable-gtk --disable-sdl --cc="ccache gcc"
           ninja qemu-system-riscv32
+          mkdir ../emulator && cp qemu-system-riscv32 ../pc-bios/esp32c3-rom.bin ../emulator/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulator
+          path: emulator/
+
+  tests:
+    name: Sleep tests (${{ matrix.env }})
+    needs: [firmware, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' }}
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.env != 'esp32-c3' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [esp32-c3, esp32-c3-arduino2, esp32-c3-arduino4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libslirp0 libpixman-1-0 libgcrypt20 mosquitto
       - uses: actions/download-artifact@v4
         with:
-          name: mailbox-firmware
+          name: emulator
+          path: emulator
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-${{ matrix.env }}
           path: fw
-      - name: Deep sleep tests
-        timeout-minutes: 15
+      - name: Sleep tests
+        timeout-minutes: 20
+        env:
+          DOMIOT_QEMU_ARGS: -L emulator
+          DOMIOT_BROKER_STOP: sudo systemctl stop mosquitto
+          DOMIOT_BROKER_START: sudo systemctl start mosquitto
         run: |
-          python3 tests/domiot/mailbox_sleep_test.py build/qemu-system-riscv32 \
+          chmod +x emulator/qemu-system-riscv32
+          python3 tests/domiot/mailbox_sleep_test.py emulator/qemu-system-riscv32 \
             fw/flash.bin fw/esp32c3.efuse
