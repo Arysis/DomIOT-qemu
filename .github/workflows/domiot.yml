@@ -1,0 +1,79 @@
+name: domIOT
+
+# Builds the ESP32-C3 emulator and runs the domIOT end-to-end tests with the
+# mailbox firmware of https://github.com/Arysis/domIOT.
+
+on:
+  push:
+    branches: ["domiot/**", picsimlab-esp32]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Mailbox firmware
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Arysis/domIOT
+          path: domiot
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('domiot/examples/boite-aux-lettres/firmware/platformio.ini') }}
+      - run: pip install platformio esptool
+      - name: Build
+        working-directory: domiot/examples/boite-aux-lettres/firmware
+        run: |
+          pio run
+          B=.pio/build/esp32-c3
+          APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -n 1)
+          esptool --chip esp32c3 merge-bin -o flash.bin --fill-flash-size 4MB \
+            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$APP0" 0x10000 $B/firmware.bin
+          python ../../../tools/phase0/make_efuse_c3.py esp32c3.efuse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mailbox-firmware
+          path: |
+            domiot/examples/boite-aux-lettres/firmware/flash.bin
+            domiot/examples/boite-aux-lettres/firmware/esp32c3.efuse
+
+  qemu:
+    name: Build qemu-system-riscv32 and run the sleep tests
+    needs: firmware
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev \
+            libgcrypt20-dev libslirp-dev python3-venv flex bison ccache mosquitto
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.sha }}
+          restore-keys: ccache-
+      - name: Build
+        run: |
+          export CCACHE_DIR=~/.cache/ccache
+          mkdir build && cd build
+          ../configure --target-list=riscv32-softmmu --enable-gcrypt --enable-slirp \
+            --disable-werror --disable-docs --disable-gtk --disable-sdl --cc="ccache gcc"
+          ninja qemu-system-riscv32
+      - uses: actions/download-artifact@v4
+        with:
+          name: mailbox-firmware
+          path: fw
+      - name: Deep sleep tests
+        timeout-minutes: 15
+        run: |
+          python3 tests/domiot/mailbox_sleep_test.py build/qemu-system-riscv32 \
+            fw/flash.bin fw/esp32c3.efuse

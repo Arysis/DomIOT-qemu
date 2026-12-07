@@ -38,6 +38,9 @@ typedef struct Esp32GpioState {
     qemu_irq gpios[34];
     qemu_irq gpios_dir[34];
     qemu_irq gpios_sync[1];
+    /* domIOT: optional observer of input level changes (deep sleep wake-up) */
+    void (*input_changed)(void *opaque, int n, int level);
+    void *input_changed_opaque;
 } Esp32GpioState;
 
 #define ESP32_GPIOS "esp32_gpios"
