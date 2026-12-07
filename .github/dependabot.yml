@@ -1,0 +1,11 @@
+# domIOT: keep the pinned GitHub Actions up to date (weekly, one grouped pull
+# request). The QEMU code itself is followed by hand from lcgamboa's branch.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

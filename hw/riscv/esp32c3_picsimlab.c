@@ -8,6 +8,7 @@
  * (at your option) any later version.
  */
 #include "qemu/osdep.h"
+#include "qemu/guest-random.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "hw/qdev-properties.h"
@@ -30,6 +31,8 @@
 #include "elf.h"
 #include "hw/misc/esp32c3_reg.h"
 #include "hw/misc/esp32c3_rtc_cntl.h"
+#include "qemu/main-loop.h"
+#include "hw/misc/domiot_timegate.h"
 #include "hw/misc/esp32c3_cache.h"
 #include "hw/char/esp32c3_uart.h"
 #include "hw/gpio/esp32c3_gpio.h"
@@ -317,9 +320,15 @@ void qemu_picsimlab_register_callbacks(void *arg)
     picsimlab_rmt_event = callbacks->picsimlab_rmt_event;
 }
 
+/*
+ * PICSimLab calls these from its own thread, and sometimes from a callback that
+ * QEMU runs with the big lock held. domIOT: take the lock only when this thread
+ * does not hold it yet, so that a pin change never races the emulated devices
+ * (an unconditional lock deadlocked in the callback case).
+ */
 void qemu_picsimlab_set_pin(int pin, int value)
 {
-    // qemu_mutex_lock_iothread ();
+    BQL_LOCK_GUARD();
     if (value)
     {
         qemu_irq_raise(pin_irq[pin]);
@@ -328,11 +337,11 @@ void qemu_picsimlab_set_pin(int pin, int value)
     {
         qemu_irq_lower(pin_irq[pin]);
     }
-    // qemu_mutex_unlock_iothread ();
 }
 
 void qemu_picsimlab_set_apin(int chn, int value)
 {
+    BQL_LOCK_GUARD();
     Esp32c3SarAdcState *s = ESP32C3_SARADC(&(global_s->saradc));
     s->ADC_values[chn] = value;
 }
@@ -393,14 +402,10 @@ static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
     }
     else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_RND_DATA_REG)
     {
-        /* Return a random 32-bit value */
-        static bool init = false;
-        if (!init)
-        {
-            srand(time(NULL));
-            init = true;
-        }
-        return rand();
+        /* Random 32-bit value; deterministic with -seed (domIOT) */
+        uint32_t r;
+        qemu_guest_getrandom_nofail(&r, sizeof(r));
+        return r;
     }
     else if (addr + ESP32C3_IO_START_ADDR == DR_REG_ASSIST_DEBUG_BASE + A_ASSIST_DEBUG_CORE_0_DEBUG_MODE_REG)
     {
@@ -825,6 +830,8 @@ static void esp32c3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C3_SYSTIMER);
     object_initialize_child(OBJECT(machine), "spi1", &ms->spi1, TYPE_ESP32C3_SPI);
     object_initialize_child(OBJECT(machine), "rtccntl", &ms->rtccntl, TYPE_ESP32C3_RTC_CNTL);
+    /* domIOT: the orchestrator pauses the machine at exact virtual times with it */
+    object_property_add_child(OBJECT(machine), "timegate", object_new(TYPE_DOMIOT_TIMEGATE));
     /* domIOT: the RTC reads the wake-up pins and hears their changes during sleep */
     ms->rtccntl.gpio = &ms->gpio.parent;
     ms->gpio.parent.input_changed = esp32c3_rtc_cntl_gpio_changed;

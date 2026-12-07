@@ -1,6 +1,15 @@
 name: 'build'
 
-on: [push, pull_request]
+# domIOT: the full build (Linux, Windows, macOS; Xtensa and RISC-V) runs for
+# release tags and on demand. Every push and pull request is already covered by
+# the faster domIOT workflow (RISC-V on Linux + end-to-end tests).
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # the release job creates a draft release
 
 jobs:
 
@@ -53,7 +62,7 @@ jobs:
         platform:
           - x86_64-linux-gnu
           - x86_64-w64-mingw32
-          - x86_64-apple-darwin
+          - aarch64-apple-darwin
         target: [xtensa-softmmu, riscv32-softmmu]
 
         include:
@@ -71,7 +80,8 @@ jobs:
             shell: msys2 {0}
             run_configure: "./.github/workflows/scripts/configure-win.sh"
 
-          - platform: x86_64-apple-darwin
+          - platform: aarch64-apple-darwin
+            # macos-15 runners are Apple Silicon: the binaries are arm64.
             runs_on: macos-15
             shell: bash -e {0}
             run_prerequisites: "./.github/workflows/scripts/prerequisites-macos.sh"
@@ -85,7 +95,7 @@ jobs:
         shell: ${{ matrix.shell }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Use Debian archive repositories (${{ matrix.target }} @ ${{ matrix.platform }})
         if : ${{ matrix.platform == 'x86_64-linux-gnu' }}
@@ -103,7 +113,7 @@ jobs:
 
       - name: Install MSYS2 prerequisites (${{ matrix.target }} @ ${{ matrix.platform }})
         if : ${{ matrix.platform == 'x86_64-w64-mingw32' }}
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           cache: true
           msystem: UCRT64
@@ -154,20 +164,20 @@ jobs:
 
       - name: Save build/build.ninja for failed builds
         if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-ninja-${{ matrix.target }}-${{ matrix.platform }}
           path: build/build.ninja
 
       - name: Dist filelist (dbg) (${{ matrix.target }} @ ${{ matrix.platform }})
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-filelist-${{ matrix.target }}-${{ matrix.platform }}
           path: |
             dist/dist-filelist-*
 
       - name: Dist artifacts (${{ matrix.target }} @ ${{ matrix.platform }})
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-qemu-${{ matrix.target }}-${{ matrix.platform }}
           path: |
@@ -202,13 +212,13 @@ jobs:
           ls -l
 
       - name: Source filelist (dbg)
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: src-filelist
           path: |
             src-filelist.txt
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-qemu-*
           path: dist
@@ -239,7 +249,7 @@ jobs:
           rm -rf -- upload && mkdir -p upload && mv -v ${DIST_FILE_LIST} upload/
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           draft: true
           files: upload/*

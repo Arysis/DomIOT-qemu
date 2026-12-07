@@ -157,6 +157,9 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
   'esp32_iomux.c'
 ))
 
+# domIOT: stop the machine at an exact virtual time
+system_ss.add(files('domiot_timegate.c'))
+
 system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
   'esp32c3_cache.c',
   'esp_sha.c',

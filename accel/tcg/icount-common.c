@@ -267,6 +267,12 @@ static void icount_warp_rt(void)
             }
             warp_delta = MIN(warp_delta, delta);
         }
+        if (cpu_virtual_clock_limit() >= 0) {
+            /* domIOT: an idle warp stops exactly at the time gate */
+            int64_t room = cpu_virtual_clock_limit() - icount_get_locked();
+
+            warp_delta = MIN(warp_delta, MAX(room, 0));
+        }
         qatomic_set_i64(&timers_state.qemu_icount_bias,
                         timers_state.qemu_icount_bias + warp_delta);
     }
@@ -300,6 +306,11 @@ void icount_start_warp_timer(void)
      * do not fire, so computing the deadline does not make sense.
      */
     if (!runstate_is_running()) {
+        return;
+    }
+
+    /* domIOT: a stop at an exact virtual time is on its way */
+    if (cpu_virtual_clock_is_held()) {
         return;
     }
 

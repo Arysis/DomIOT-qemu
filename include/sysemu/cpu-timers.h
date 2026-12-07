@@ -94,6 +94,15 @@ int64_t cpu_get_ticks(void);
  */
 int64_t cpu_get_clock(void);
 
+/* domIOT: advance QEMU_CLOCK_VIRTUAL at once by delta ns (BQL held) */
+void cpu_virtual_clock_jump(int64_t delta);
+/* domIOT: no icount warp until the machine runs again (BQL held) */
+void cpu_virtual_clock_hold(void);
+bool cpu_virtual_clock_is_held(void);
+/* domIOT: an icount idle warp never moves the clock past this time (-1: none) */
+void cpu_virtual_clock_set_limit(int64_t ns);
+int64_t cpu_virtual_clock_limit(void);
+
 void qemu_timer_notify_cb(void *opaque, QEMUClockType type);
 
 /* get/set VIRTUAL clock and VM elapsed ticks via the cpus accel interface */

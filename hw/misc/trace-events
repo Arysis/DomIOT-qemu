@@ -368,3 +368,8 @@ aspeed_sli_read(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx
 aspeed_sliio_write(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
 aspeed_sliio_read(uint64_t offset, unsigned int size, uint32_t data) "To 0x%" PRIx64 " of size %u: 0x%" PRIx32
 
+
+# esp32c3_rtc_cntl.c (domIOT: enable with -trace "esp32c3_rtc_*")
+esp32c3_rtc_sleep(const char *kind, int64_t timer_us, uint32_t high, uint32_t low, const char *mode, const char *pause) "%s sleep, timer=%" PRId64 " us, gpio wake-up high=0x%02x low=0x%02x, mode=%s%s"
+esp32c3_rtc_sleep_forever(void) "no wake-up source, the chip sleeps forever"
+esp32c3_rtc_wake(const char *cause, uint32_t pins, int64_t rtc_time_us) "cause=%s pins=0x%02x rtc_time_us=%" PRId64
