@@ -118,7 +118,7 @@ jobs:
           TARGET: riscv32-softmmu
         run: |
           ./.github/workflows/scripts/configure-win.sh
-          ninja -C build qemu-system-riscv32
+          ninja -C build qemu-system-riscv32.exe
       - name: Package for a manual test
         run: |
           mkdir -p pkg && cp build/qemu-system-riscv32.exe pc-bios/esp32c3-rom.bin "$RUNNER_TEMP/before_after.py" pkg/
