@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [upstream, mainloop, seed]
+        variant: [upstream, mainloop, seed, cal]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +43,8 @@ jobs:
             mainloop) git checkout -q $MAINLOOP ;;
             seed) git checkout -q $MAINLOOP
                   git -c user.name=ci -c user.email=ci@localhost cherry-pick $SEED ;;
+            cal) git checkout -q $MAINLOOP
+                 git -c user.name=ci -c user.email=ci@localhost cherry-pick $CAL ;;
           esac
           git log --oneline -3
       - name: Build
@@ -54,6 +56,13 @@ jobs:
           ../configure --target-list=riscv32-softmmu --enable-gcrypt --enable-slirp \
             --disable-werror --disable-docs --disable-gtk --disable-sdl
           ninja qemu-system-riscv32
+      - name: Package for a manual test
+        run: |
+          mkdir -p pkg && cp build/qemu-system-riscv32 pc-bios/esp32c3-rom.bin /tmp/before_after.py pkg/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.variant }}
+          path: pkg/
       - name: Checks
         env:
           QEMU_ARGS: -L pc-bios
@@ -70,7 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [mainloop, cal]
+        variant: [upstream, mainloop, seed, cal]
     defaults:
       run:
         shell: msys2 {0}
@@ -91,10 +100,14 @@ jobs:
       - name: Source of this variant
         run: |
           cp tests/domiot/before_after.py "$RUNNER_TEMP/"
-          git checkout -q $MAINLOOP
-          if [ "${{ matrix.variant }}" = cal ]; then
-            git -c user.name=ci -c user.email=ci@localhost cherry-pick $CAL
-          fi
+          case "${{ matrix.variant }}" in
+            upstream) git checkout -q $UPSTREAM ;;
+            mainloop) git checkout -q $MAINLOOP ;;
+            seed) git checkout -q $MAINLOOP
+                  git -c user.name=ci -c user.email=ci@localhost cherry-pick $SEED ;;
+            cal) git checkout -q $MAINLOOP
+                 git -c user.name=ci -c user.email=ci@localhost cherry-pick $CAL ;;
+          esac
           git log --oneline -3
       - name: Build (same configuration as lcgamboa's Windows release)
         env:
@@ -102,9 +115,20 @@ jobs:
         run: |
           ./.github/workflows/scripts/configure-win.sh
           ninja -C build qemu-system-riscv32
-      - name: Calibration check
+      - name: Package for a manual test
+        run: |
+          mkdir -p pkg && cp build/qemu-system-riscv32.exe pc-bios/esp32c3-rom.bin "$RUNNER_TEMP/before_after.py" pkg/
+          ldd pkg/qemu-system-riscv32.exe | grep -i ucrt64 | awk '{print $3}' | xargs -r -I{} cp {} pkg/ || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.variant }}
+          path: pkg/
+      - name: Checks
         env:
           QEMU_ARGS: -L pc-bios
         run: |
-          python "$RUNNER_TEMP/before_after.py" build/qemu-system-riscv32.exe calibration | tee out.txt
+          for c in qtest incoming seed calibration; do
+            timeout 120 python "$RUNNER_TEMP/before_after.py" build/qemu-system-riscv32.exe $c \
+              | tee -a out.txt || echo "RESULT $c crashed" | tee -a out.txt
+          done
           { echo "### Windows, ${{ matrix.variant }}"; echo '```'; grep RESULT out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
