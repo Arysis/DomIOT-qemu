@@ -17,7 +17,7 @@ permissions:
 
 env:
   # domIOT commit whose mailbox firmware is tested. Update it with the firmware.
-  DOMIOT_REF: 004ffbfa05bd3f76119b2fdc5e24710d56417070
+  DOMIOT_REF: 89283b6b57eeb613daf02ed50371b8c4a6ee3a43
 
 jobs:
   firmware:
