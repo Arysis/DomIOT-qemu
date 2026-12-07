@@ -284,6 +284,7 @@ static void esp32c3_rtc_sleep_start(ESP32C3RtcCntlState *s)
     if (s->pause_on_sleep) {
         /* Let the orchestrator look first; arm when it resumes the machine */
         s->arm_on_resume = true;
+        cpu_virtual_clock_hold();
         vm_stop(RUN_STATE_PAUSED);
         return;
     }

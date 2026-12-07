@@ -8,8 +8,9 @@
  * the QMP STOP event, and "fired" is incremented; "cont" resumes it. This is
  * how the orchestrator owns time: it lets the firmware run up to its next
  * scenario event and never past it. With -icount the stop happens on the
- * exact instruction. A deep sleep skipped by the ESP32-C3 RTC also stops at
- * the earliest gate. deadline-ns = -1 disarms the gate; "clock-ns" reads the
+ * exact instruction, also with "sleep=on": idle warps are clamped to the
+ * gate, and the clock is held until the machine has really stopped. A deep
+ * sleep skipped by the ESP32-C3 RTC also stops at the earliest gate. deadline-ns = -1 disarms the gate; "clock-ns" reads the
  * virtual clock.
  *
  * This program is free software; you can redistribute it and/or modify
@@ -23,6 +24,7 @@
 #include "qemu/queue.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
+#include "sysemu/cpu-timers.h"
 #include "sysemu/runstate.h"
 #include "hw/misc/domiot_timegate.h"
 
@@ -51,12 +53,20 @@ int64_t domiot_timegate_next_deadline(void)
     return best;
 }
 
+static void domiot_timegate_update_limit(void)
+{
+    cpu_virtual_clock_set_limit(domiot_timegate_next_deadline());
+}
+
 static void domiot_timegate_cb(void *opaque)
 {
     DomiotTimeGate *g = opaque;
 
     g->deadline_ns = -1;
+    domiot_timegate_update_limit();
     g->fired++;
+    /* No idle warp may move the clock until the main loop has stopped */
+    cpu_virtual_clock_hold();
     /* From a vCPU thread this stops the CPU at once and asks the main loop */
     vm_stop(RUN_STATE_PAUSED);
 }
@@ -82,6 +92,7 @@ static void domiot_timegate_set_deadline(Object *obj, Visitor *v, const char *na
     if (value < 0) {
         g->deadline_ns = -1;
         timer_del(g->timer);
+        domiot_timegate_update_limit();
         return;
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -92,6 +103,7 @@ static void domiot_timegate_set_deadline(Object *obj, Visitor *v, const char *na
     }
     g->deadline_ns = value;
     timer_mod_ns(g->timer, value);
+    domiot_timegate_update_limit();
 }
 
 static void domiot_timegate_get_fired(Object *obj, Visitor *v, const char *name,
@@ -125,6 +137,7 @@ static void domiot_timegate_finalize(Object *obj)
 
     QTAILQ_REMOVE(&gates, g, next);
     timer_free(g->timer);
+    domiot_timegate_update_limit();
 }
 
 static void domiot_timegate_class_init(ObjectClass *oc, void *data)

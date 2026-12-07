@@ -100,6 +100,63 @@ int64_t cpu_get_clock(void)
 }
 
 /*
+ * domIOT: forget the idle warp that "-icount sleep=on" may have started.
+ * When it is accounted, that warp adds the real time the vCPUs spent idle
+ * since it started, so the clock would end up a few microseconds past the
+ * exact time the orchestrator asked for. Caller holds the BQL.
+ */
+static void cpu_virtual_clock_drop_warp(void)
+{
+    if (!icount_enabled() || !timers_state.icount_warp_timer) {
+        return;
+    }
+    timer_del(timers_state.icount_warp_timer);
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    timers_state.vm_clock_warp_start = -1;
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+}
+
+/*
+ * domIOT: between a stop request made at an exact virtual time (time gate,
+ * pause on sleep) and the moment the main loop really stops the machine, an
+ * idle vCPU would let icount warp the clock: by the real time that passes
+ * with sleep=on, or straight to the next timer with sleep=off. Holding the
+ * clock forbids those warps; the hold ends when the machine runs again.
+ */
+static bool virtual_clock_held;
+
+/*
+ * domIOT: the earliest time gate, -1 if none. With "-icount sleep=on" an idle
+ * warp adds the real time that passed, which is always a little more than
+ * the time left until the next timer: the gate would fire tens of
+ * microseconds late. icount clamps its warps to this limit instead.
+ */
+static int64_t virtual_clock_limit = -1;
+
+void cpu_virtual_clock_set_limit(int64_t ns)
+{
+    virtual_clock_limit = ns;
+}
+
+int64_t cpu_virtual_clock_limit(void)
+{
+    return virtual_clock_limit;
+}
+
+void cpu_virtual_clock_hold(void)
+{
+    virtual_clock_held = true;
+    cpu_virtual_clock_drop_warp();
+}
+
+bool cpu_virtual_clock_is_held(void)
+{
+    return virtual_clock_held;
+}
+
+/*
  * domIOT: advance QEMU_CLOCK_VIRTUAL at once by @delta ns, as if the machine
  * had been idle for that long. Every device and timer sees the same jump, so
  * there is still a single virtual clock; timers whose deadline is passed fire
@@ -110,6 +167,8 @@ void cpu_virtual_clock_jump(int64_t delta)
     if (delta <= 0) {
         return;
     }
+    /* The jump lands on an exact time: no idle warp on top of it */
+    cpu_virtual_clock_drop_warp();
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
     if (icount_enabled()) {
@@ -129,6 +188,8 @@ void cpu_virtual_clock_jump(int64_t delta)
  */
 void cpu_enable_ticks(void)
 {
+    /* domIOT: the machine runs again, icount may warp the clock again */
+    virtual_clock_held = false;
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
     if (!timers_state.cpu_ticks_enabled) {
