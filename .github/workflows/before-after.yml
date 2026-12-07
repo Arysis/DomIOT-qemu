@@ -1,0 +1,110 @@
+name: before-after
+
+# Shows each fix proposed to lcgamboa/qemu "before" and "after", with the
+# same check on two builds that differ only by that fix.
+#   qtest, incoming : upstream picsimlab-esp32 (faf8ac1) vs + main-loop fix
+#   seed            : main-loop fix vs + seeded-random fix (qtest needs the first)
+#   calibration     : main-loop fix vs + 64-bit fix, on Windows (the bug is
+#                     Windows-only) and on Linux as the reference value
+# The 5th fix (big QEMU lock in PICSimLab's pin functions) is a race with
+# PICSimLab's thread: there is no deterministic before/after test for it.
+
+on:
+  push:
+    branches: [demo/before-after]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: faf8ac1d425bd662bafb50d698840cab2705ee94
+  MAINLOOP: cbc5cd9c78264cf24623bf6ca6143e43fcdd44db
+  SEED: 145afe3dfddb298b1304fc633ffbf458ab00d735
+  CAL: 42e6a0302fca1502ee4b011d4b4562eea40dfa8e
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [upstream, mainloop, seed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Source of this variant
+        run: |
+          cp tests/domiot/before_after.py /tmp/
+          case "${{ matrix.variant }}" in
+            upstream) git checkout -q $UPSTREAM ;;
+            mainloop) git checkout -q $MAINLOOP ;;
+            seed) git checkout -q $MAINLOOP
+                  git -c user.name=ci -c user.email=ci@localhost cherry-pick $SEED ;;
+          esac
+          git log --oneline -3
+      - name: Build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev \
+            libgcrypt20-dev libslirp-dev python3-venv flex bison
+          mkdir build && cd build
+          ../configure --target-list=riscv32-softmmu --enable-gcrypt --enable-slirp \
+            --disable-werror --disable-docs --disable-gtk --disable-sdl
+          ninja qemu-system-riscv32
+      - name: Checks
+        env:
+          QEMU_ARGS: -L pc-bios
+        run: |
+          for c in qtest incoming seed calibration; do
+            timeout 120 python3 /tmp/before_after.py build/qemu-system-riscv32 $c \
+              | tee -a /tmp/out.txt || echo "RESULT $c crashed" | tee -a /tmp/out.txt
+          done
+          { echo "### Linux, ${{ matrix.variant }}"; echo '```'; grep RESULT /tmp/out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows ${{ matrix.variant }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [mainloop, cal]
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          install: >-
+            diffutils git
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-libgcrypt mingw-w64-ucrt-x86_64-libiconv
+            mingw-w64-ucrt-x86_64-libslirp mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pixman mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-SDL2
+      - name: Source of this variant
+        run: |
+          cp tests/domiot/before_after.py "$RUNNER_TEMP/"
+          git checkout -q $MAINLOOP
+          if [ "${{ matrix.variant }}" = cal ]; then
+            git -c user.name=ci -c user.email=ci@localhost cherry-pick $CAL
+          fi
+          git log --oneline -3
+      - name: Build (same configuration as lcgamboa's Windows release)
+        env:
+          TARGET: riscv32-softmmu
+        run: |
+          ./.github/workflows/scripts/configure-win.sh
+          ninja -C build qemu-system-riscv32
+      - name: Calibration check
+        env:
+          QEMU_ARGS: -L pc-bios
+        run: |
+          python "$RUNNER_TEMP/before_after.py" build/qemu-system-riscv32.exe calibration | tee out.txt
+          { echo "### Windows, ${{ matrix.variant }}"; echo '```'; grep RESULT out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
