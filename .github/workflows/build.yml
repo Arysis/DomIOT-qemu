@@ -169,8 +169,11 @@ jobs:
         if: ${{ matrix.target == 'riscv32-softmmu' }}
         timeout-minutes: 3
         run: |
-          printf 'qom-list /machine/timegate\nquit\n' | install/qemu/bin/qemu-system-riscv32 \
-            -M esp32c3-picsimlab -display none -S -monitor stdio -serial null -nic none \
+          # Type the commands once the monitor prompt is up: on Windows, keys
+          # read before it are dropped ("unknown command: 'om-list'").
+          { sleep 5; printf 'qom-list /machine/timegate\nquit\n'; } \
+            | install/qemu/bin/qemu-system-riscv32 \
+                -M esp32c3-picsimlab -display none -S -monitor stdio -serial null -nic none \
             | tee smoke.txt
           grep -q "serial-events" smoke.txt
 
