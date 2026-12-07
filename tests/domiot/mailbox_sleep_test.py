@@ -109,9 +109,12 @@ class Machine:
 
     # QMP ---------------------------------------------------------------------------
     def _qmp_read(self):
-        for raw in self.qmpf:
-            msg = json.loads(raw)
-            (self.events if "event" in msg else self.replies).put(msg)
+        try:
+            for raw in self.qmpf:
+                msg = json.loads(raw)
+                (self.events if "event" in msg else self.replies).put(msg)
+        except (OSError, ValueError):
+            pass  # QEMU killed at the end of a test
 
     def qmp_cmd(self, execute, **arguments):
         if self.qmp is None:
