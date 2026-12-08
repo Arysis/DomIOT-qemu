@@ -404,7 +404,6 @@ TESTS = {
     "lost-event": test_lost_event,
     "determinism": test_determinism,
     "fast-idle": test_fast_idle,
-    "redirect": test_redirect,
 }
 
 
@@ -500,6 +499,9 @@ def test_redirect(qemu, flash, efuse):
         for b in brokers:
             b.close()
         host_broker.close()
+
+
+TESTS["redirect"] = test_redirect
 
 
 def main():
