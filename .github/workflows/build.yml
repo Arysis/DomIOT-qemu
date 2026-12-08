@@ -162,6 +162,21 @@ jobs:
           tar -cJvf ${DIST_DIR}/${ARCHIVE_NAME} qemu > ${DIST_DIR}/dist-filelist-${TARGET}-${PLATFORM}.txt 2>&1
           echo "dist/dist-${PROJECT_NAME}-${TARGET}-${PLATFORM}/${ARCHIVE_NAME}" > ${DIST_DIR}/file_${PLATFORM}_${TARGET}
 
+      # What domIOT does first, on the tree that goes into the archive: start the
+      # machine paused and look at its time gate. A missing ROM, DLL or domIOT
+      # feature stops here, with QEMU's message (phase 1 review, finding 10).
+      - name: Smoke test of the packaged emulator (${{ matrix.target }} @ ${{ matrix.platform }})
+        if: ${{ matrix.target == 'riscv32-softmmu' }}
+        timeout-minutes: 3
+        run: |
+          # Type the commands once the monitor prompt is up: on Windows, keys
+          # read before it are dropped ("unknown command: 'om-list'").
+          { sleep 5; printf 'qom-list /machine/timegate\nquit\n'; } \
+            | install/qemu/bin/qemu-system-riscv32 \
+                -M esp32c3-picsimlab -display none -S -monitor stdio -serial null -nic none \
+            | tee smoke.txt
+          grep -q "serial-events" smoke.txt
+
       - name: Save build/build.ninja for failed builds
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

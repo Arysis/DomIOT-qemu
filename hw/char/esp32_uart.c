@@ -23,6 +23,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/char/esp32_uart.h"
+#include "hw/misc/domiot_serial.h"
 #include "trace.h"
 
 
@@ -266,6 +267,7 @@ static gboolean uart_transmit(void *do_not_use, GIOCondition cond, void *opaque)
           /*int r = */qemu_chr_fe_write(&s->chr, &b, 1);
         }
         picsimlab_uart_tx_event(s->id, b);
+        domiot_serial_tx(s->id, b);
         fifo8_pop(&s->tx_fifo); //don´t wait for uart read when port closed, serial data will be lost 
 /*
         if (r == 1) {

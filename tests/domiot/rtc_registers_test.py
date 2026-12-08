@@ -11,6 +11,8 @@ takes milliseconds and is exactly repeatable.
   gpio          a wake-up pin set from QMP ends the sleep and is reported
   reset         a reset during a sleep ends it, and the next sleep works
   snapshot      a sleep in progress survives migration to a file and back
+  serial        each UART line comes as a DOMIOT_SERIAL QMP event with the virtual
+                time of its first byte, an unfinished line before the STOP event
 
 Usage: rtc_registers_test.py QEMU [TEST...]
 Extra QEMU arguments can be given in DOMIOT_QEMU_ARGS (for example -L dir).
@@ -36,6 +38,8 @@ WAKEUP_STATE = RTC + 0x3C
 DIG_PWC = RTC + 0x88
 WAKEUP_CAUSE = RTC + 0xF8
 GPIO_WAKEUP = RTC + 0x110
+UART0_FIFO = 0x60000000
+UART1_FIFO = 0x60010000
 TIMG0_RTCCALICFG = 0x6001F068
 TIMG0_RTCCALICFG1 = 0x6001F06C
 
@@ -77,6 +81,7 @@ class QTest:
         self.qmp.connect(qmp_path)
         self.qmpf = self.qmp.makefile("rw")
         self.qmpf.readline()
+        self.events = []
         self.qmp_cmd("qmp_capabilities")
 
     def _qtest(self, line):
@@ -111,6 +116,7 @@ class QTest:
         while True:
             msg = json.loads(self.qmpf.readline())
             if "event" in msg:
+                self.events.append(msg)
                 continue
             if "error" in msg:
                 raise AssertionError(f"QMP {execute}: {msg['error']}")
@@ -118,6 +124,18 @@ class QTest:
 
     def rtc(self, prop):
         return self.qmp_cmd("qom-get", path="/machine/rtccntl", property=prop)
+
+    def take_events(self):
+        """The QMP events received so far: a command's reply comes after them."""
+        self.qmp_cmd("query-status")
+        events, self.events = self.events, []
+        return [(e["event"], e.get("data", {})) for e in events]
+
+    def uart_write(self, fifo, text, step_ns=0):
+        for byte in text.encode():
+            self.write(fifo, byte)
+            if step_ns:
+                self.step(step_ns)
 
     def close(self):
         self.proc.kill()
@@ -255,6 +273,47 @@ def test_snapshot(qemu):
         r.close()
 
 
+def test_serial(qemu):
+    q = QTest(qemu)
+    try:
+        q.uart_write(UART0_FIFO, "off\n")
+        assert q.take_events() == [], "events before serial-events was turned on"
+        q.qmp_cmd("qom-set", path="/machine/timegate", property="serial-events", value=True)
+        start = q.step(1_000_000)
+        q.uart_write(UART0_FIFO, "[domiot] wake=gpio\r\n", step_ns=1000)
+        q.uart_write(UART1_FIFO, "uart1\n")
+        events = q.take_events()
+        assert events == [
+            ("DOMIOT_SERIAL", {"uart": 0, "clock-ns": start, "line": "[domiot] wake=gpio",
+                               "eol": True}),
+            ("DOMIOT_SERIAL", {"uart": 1, "clock-ns": q.now(), "line": "uart1", "eol": True}),
+        ], events
+        # Unfinished when the machine stops: sent before STOP, the end comes later
+        before = q.now()
+        q.uart_write(UART0_FIFO, "going to sl")
+        q.qmp_cmd("stop")
+        events = q.take_events()
+        assert events == [
+            ("DOMIOT_SERIAL", {"uart": 0, "clock-ns": before, "line": "going to sl",
+                               "eol": False}),
+            ("STOP", {}),
+        ], events
+        q.qmp_cmd("cont")
+        q.step(500)
+        q.uart_write(UART0_FIFO, "eep\n")
+        events = [e for e in q.take_events() if e[0] == "DOMIOT_SERIAL"]
+        assert events == [
+            ("DOMIOT_SERIAL", {"uart": 0, "clock-ns": before + 500, "line": "eep",
+                               "eol": True}),
+        ], events
+        q.qmp_cmd("qom-set", path="/machine/timegate", property="serial-events", value=False)
+        q.uart_write(UART0_FIFO, "quiet\n")
+        assert q.take_events() == [], "events after serial-events was turned off"
+        print("OK: UART lines come as QMP events, stamped with the virtual clock", flush=True)
+    finally:
+        q.close()
+
+
 TESTS = {
     "timer": test_timer,
     "ticks": test_ticks,
@@ -262,6 +321,7 @@ TESTS = {
     "gpio": test_gpio,
     "reset": test_reset,
     "snapshot": test_snapshot,
+    "serial": test_serial,
 }
 
 

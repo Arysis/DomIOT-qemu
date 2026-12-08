@@ -41,6 +41,7 @@
 #include <libslirp.h>
 #include "chardev/char-fe.h"
 #include "sysemu/sysemu.h"
+#include "sysemu/cpu-timers.h"
 #include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "qapi/qmp/qdict.h"
@@ -120,6 +121,9 @@ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
     uint8_t min_pkt[ETH_ZLEN];
     size_t min_pktsz = sizeof(min_pkt);
 
+    /* domIOT: the guest's network is busy, idle time follows real time */
+    cpu_virtual_clock_net_activity();
+
     if (net_peer_needs_padding(&s->nc)) {
         if (eth_pad_short_frame(min_pkt, &min_pktsz, pkt, pkt_len)) {
             pkt = min_pkt;
@@ -134,6 +138,7 @@ static ssize_t net_slirp_receive(NetClientState *nc, const uint8_t *buf, size_t 
 {
     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
 
+    cpu_virtual_clock_net_activity();
     slirp_input(s->slirp, buf, size);
 
     return size;
