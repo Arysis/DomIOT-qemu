@@ -31,3 +31,38 @@
 ##
 { 'event': 'DOMIOT_SERIAL',
   'data': { 'uart': 'int', 'clock-ns': 'int', 'line': 'str', 'eol': 'bool' } }
+
+##
+# @DomiotWakeCause:
+#
+# What woke the emulated chip up.
+#
+# @timer: the RTC alarm
+#
+# @gpio: a wake-up pin at its level
+#
+# Since: 9.2
+##
+{ 'enum': 'DomiotWakeCause', 'data': [ 'timer', 'gpio' ] }
+
+##
+# @DOMIOT_WAKE:
+#
+# The emulated chip woke up from a sleep.  After a deep sleep it
+# restarts at once, with reset reason DEEPSLEEP_RESET.  The last cause
+# can also be read from the "wake-cause" property of /machine/rtccntl.
+#
+# @cause: what woke it up
+#
+# @pins: the wake-up pins at their level, one bit per GPIO (0 for the
+#     timer)
+#
+# @deep: true after a deep sleep, false after a light sleep
+#
+# @clock-ns: QEMU_CLOCK_VIRTUAL, in ns, at the wake-up
+#
+# Since: 9.2
+##
+{ 'event': 'DOMIOT_WAKE',
+  'data': { 'cause': 'DomiotWakeCause', 'pins': 'uint32', 'deep': 'bool',
+            'clock-ns': 'int' } }
