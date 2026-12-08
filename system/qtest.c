@@ -873,7 +873,7 @@ static bool qtest_server_start(QTest *q, Error **errp)
     if (!qemu_chr_fe_init(&q->qtest_chr, chr, errp)) {
         return false;
     }
-    /* domIOT: this fork runs its main loop on a private GLib context (see
+    /* this fork runs its main loop on a private GLib context (see
      * util/main-loop.c), so the qtest chardev must be polled there, as the
      * gdbstub does; with NULL its commands were never read. */
     qemu_chr_fe_set_handlers(&q->qtest_chr, qtest_can_read, qtest_read,

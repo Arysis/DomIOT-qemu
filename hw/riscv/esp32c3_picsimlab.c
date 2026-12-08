@@ -322,9 +322,9 @@ void qemu_picsimlab_register_callbacks(void *arg)
 
 /*
  * PICSimLab calls these from its own thread, and sometimes from a callback that
- * QEMU runs with the big lock held. domIOT: take the lock only when this thread
- * does not hold it yet, so that a pin change never races the emulated devices
- * (an unconditional lock deadlocked in the callback case).
+ * QEMU runs with the big lock held. Take the lock only when this thread does not
+ * hold it yet, so that a pin change never races the emulated devices (an
+ * unconditional lock would deadlock in the callback case).
  */
 void qemu_picsimlab_set_pin(int pin, int value)
 {
