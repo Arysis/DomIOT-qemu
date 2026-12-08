@@ -23,6 +23,7 @@
 #include "sysemu/cpus.h"
 #include "sysemu/cpu-timers.h"
 #include "qapi/visitor.h"
+#include "qapi/qapi-events-domiot.h"
 #include "hw/misc/domiot_timegate.h"
 #include "migration/vmstate.h"
 #include "trace.h"
@@ -68,6 +69,8 @@ static void esp32c3_reset_request(void *opaque, int n, int level)
  * - pause-on-sleep=on pauses the machine as it falls asleep (QMP STOP event):
  *   the orchestrator reads sleep-state, wake-deadline-ns, wake-gpio-high and
  *   wake-gpio-low, arms a gate or sets a pin, then sends "cont".
+ * - each wake-up sends a DOMIOT_WAKE event (cause, pins, virtual time), and
+ *   the wake-cause property keeps the last cause.
  *
  * A pin set from QMP (qom-set /machine/gpio gpio5 true) wakes the chip when
  * it is enabled at that level; a wake-up pin already at its level ends the
@@ -167,6 +170,10 @@ static void esp32c3_rtc_wake(ESP32C3RtcCntlState *s, uint32_t cause, uint32_t pi
     s->state0 &= ~R_RTC_CNTL_RTC_STATE0_SLEEP_EN_MASK;
     trace_esp32c3_rtc_wake(cause == ESP32C3_RTC_TIMER_TRIG_EN ? "timer" : "gpio", pins,
                            esp32c3_rtc_now_ns(s) / 1000);
+    /* domIOT: the orchestrator writes the wake-up into its timeline */
+    qapi_event_send_domiot_wake(cause == ESP32C3_RTC_TIMER_TRIG_EN ? DOMIOT_WAKE_CAUSE_TIMER
+                                                                   : DOMIOT_WAKE_CAUSE_GPIO,
+                                pins, s->deep_sleep, esp32c3_rtc_now_ns(s));
 
     if (s->deep_sleep) {
         /* The digital core restarts; RTC registers and RTC memory are kept */
@@ -315,6 +322,21 @@ static void esp32c3_rtc_get_deadline(Object *obj, Visitor *v, const char *name,
     int64_t value = s->sleeping ? s->wake_deadline_ns : -1;
 
     visit_type_int64(v, name, &value, errp);
+}
+
+/* The cause of the last wake-up: "timer", "gpio", or "none" since power-on */
+static char *esp32c3_rtc_get_wake_cause(Object *obj, Error **errp)
+{
+    ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(obj);
+
+    switch (s->wakeup_cause) {
+    case ESP32C3_RTC_TIMER_TRIG_EN:
+        return g_strdup(DomiotWakeCause_str(DOMIOT_WAKE_CAUSE_TIMER));
+    case ESP32C3_RTC_GPIO_TRIG_EN:
+        return g_strdup(DomiotWakeCause_str(DOMIOT_WAKE_CAUSE_GPIO));
+    default:
+        return g_strdup("none");
+    }
 }
 
 static void esp32c3_rtc_get_time(Object *obj, Visitor *v, const char *name,
@@ -567,6 +589,7 @@ static void esp32c3_rtc_cntl_init(Object *obj)
 
     /* domIOT: what the orchestrator reads when the chip falls asleep */
     object_property_add_str(obj, "sleep-state", esp32c3_rtc_get_sleep_state, NULL);
+    object_property_add_str(obj, "wake-cause", esp32c3_rtc_get_wake_cause, NULL);
     object_property_add(obj, "wake-deadline-ns", "int", esp32c3_rtc_get_deadline,
                         NULL, NULL, NULL);
     object_property_add(obj, "wake-gpio-high", "uint32", esp32c3_rtc_get_gpio, NULL, NULL,
