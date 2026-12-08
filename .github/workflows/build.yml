@@ -1,15 +1,26 @@
 name: 'build'
 
 # domIOT: the full build (Linux, Windows, macOS; Xtensa and RISC-V) runs for
-# release tags and on demand. Every push and pull request is already covered by
-# the faster domIOT workflow (RISC-V on Linux + end-to-end tests).
+# pre-release tags and on demand. Every push and pull request is already covered
+# by the faster domIOT workflow (RISC-V on Linux + end-to-end tests).
+#
+# Pre-releases (phase 1 review, finding 11): run this workflow on domiot/main
+# with a tag such as v9.2.2-domiot.1 (QEMU's version, then our own number), or
+# push such a tag. The archives are published as a GitHub pre-release, which
+# "domiot emulator install" downloads. A platform whose build failed (macOS
+# runners are sometimes not available) is left out; Linux and Windows are needed.
 on:
   push:
-    tags: ["*"]
+    tags: ["v*-domiot.*"]
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Publish a pre-release with this tag, for example v9.2.2-domiot.1 (domiot/main only). Empty: build only."
+        required: false
+        default: ""
 
 permissions:
-  contents: write  # the release job creates a draft release
+  contents: write  # the release job creates the pre-release
 
 jobs:
 
@@ -17,19 +28,36 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       VERSION: ${{ steps.Vars.outputs.VERSION }}
+      RELEASE: ${{ steps.Vars.outputs.RELEASE }}
       PROJECT_NAME: ${{ steps.Vars.outputs.PROJECT_NAME }}
       REPOSITORY_URL: ${{ steps.Vars.outputs.REPOSITORY_URL }}
     steps:
       - id: Vars
+        env:
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           echo "ref_type: ${{ github.ref_type }}"
           echo "ref: ${{ github.ref }}"
           echo "sha: ${{ github.sha }}"
           echo ""
+          RELEASE=""
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VERSION=${{ github.ref }}
-            VERSION=${VERSION#"refs/tags/"}
-            VERSION=${VERSION//"-"/"_"}   # replace dashes with underscores in the version
+            RELEASE=${{ github.ref }}
+            RELEASE=${RELEASE#"refs/tags/"}
+          elif [[ -n "$PRERELEASE" ]]; then
+            if [[ "${{ github.ref }}" != "refs/heads/domiot/main" ]]; then
+              echo "::error::pre-releases come from domiot/main only, not ${{ github.ref }}"
+              exit 1
+            fi
+            RELEASE=$PRERELEASE
+          fi
+          if [[ -n "$RELEASE" ]]; then
+            if [[ ! "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-domiot\.[0-9]+$ ]]; then
+              echo "::error::a pre-release tag looks like v9.2.2-domiot.1, not $RELEASE"
+              exit 1
+            fi
+            echo "RELEASE=$RELEASE" >> "$GITHUB_OUTPUT"
+            VERSION=${RELEASE//"-"/"_"}   # replace dashes with underscores in the version
           else
             VERSION=${{ github.sha }}
             VERSION=g${VERSION:0:8}
@@ -199,7 +227,9 @@ jobs:
             dist/
 
   Upload:
-    if: startsWith(github.ref, 'refs/tags/')
+    # Also when a platform failed or was not built (macOS runners are sometimes
+    # missing): the archives that exist are published, Linux and Windows needed.
+    if: ${{ !cancelled() && needs.Vars.outputs.RELEASE != '' }}
     needs: [ Vars, Build ]
     runs-on: ubuntu-latest
     permissions:
@@ -218,8 +248,12 @@ jobs:
           export RELEASE_SRC_FILE="${PROJECT_NAME}-${VERSION}-src.tar.xz"
           echo "RELEASE_SRC_FILE=$RELEASE_SRC_FILE" >> "$GITHUB_OUTPUT"
 
+          # The sources of the very commit that was built (not the branch head)
           rm -rf -- "${RELEASE_SRC_NAME}" "${RELEASE_SRC_FILE}"
-          git clone --quiet --depth 1 --recurse-submodules --shallow-submodules "${REPOSITORY_URL}" "${RELEASE_SRC_NAME}"
+          git init --quiet "${RELEASE_SRC_NAME}"
+          git -C "${RELEASE_SRC_NAME}" fetch --quiet --depth 1 "${REPOSITORY_URL}" "${GITHUB_SHA}"
+          git -C "${RELEASE_SRC_NAME}" checkout --quiet FETCH_HEAD
+          git -C "${RELEASE_SRC_NAME}" submodule update --quiet --init --recursive --depth 1
           find "${RELEASE_SRC_NAME}" -name ".git" -type d -exec rm -rf -- "{}" +
           find "${RELEASE_SRC_NAME}" -name .git\* -exec rm -rf -- {} +
           tar -cJvf "${RELEASE_SRC_FILE}" "${RELEASE_SRC_NAME}" > src-filelist.txt 2>&1
@@ -243,8 +277,16 @@ jobs:
           RELEASE_CHECKSUM_FILE: ${{ steps.create-source.outputs.RELEASE_CHECKSUM_FILE }}
           RELEASE_SRC_FILE: ${{ steps.create-source.outputs.RELEASE_SRC_FILE }}
         run: |
-          ls -l
-          DIST_FILE_LIST=$(find . -name file_\* -exec cat {} \+)
+          ls -lR dist
+          # domIOT needs the RISC-V emulator for Linux and Windows
+          for platform in x86_64-linux-gnu x86_64-w64-mingw32; do
+            if ! ls dist/*/*-riscv32-softmmu-*-${platform}.tar.xz > /dev/null 2>&1; then
+              echo "::error::no riscv32-softmmu archive for ${platform}: no pre-release"
+              exit 1
+            fi
+          done
+          # Each platform's archive, as downloaded: dist/dist-qemu-TARGET-PLATFORM/*.tar.xz
+          DIST_FILE_LIST=$(find dist -name '*.tar.xz' | sort)
           DIST_FILE_LIST="${DIST_FILE_LIST} ${RELEASE_SRC_FILE}"
           RELEASE_CHECKSUM_FILE=$(realpath "${RELEASE_CHECKSUM_FILE}")
           for n in $DIST_FILE_LIST; do
@@ -263,8 +305,21 @@ jobs:
           cat "${RELEASE_CHECKSUM_FILE}"
           rm -rf -- upload && mkdir -p upload && mv -v ${DIST_FILE_LIST} upload/
 
-      - name: Release
+      - name: Pre-release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          draft: true
+          tag_name: ${{ needs.Vars.outputs.RELEASE }}
+          target_commitish: ${{ github.sha }}
+          name: DomIOT-qemu ${{ needs.Vars.outputs.RELEASE }}
+          prerelease: true
+          draft: false
+          fail_on_unmatched_files: true
           files: upload/*
+          body: |
+            Pre-release of the emulator for [domIOT](https://github.com/Arysis/domIOT), built from ${{ github.sha }} (QEMU 9.2.2 with the lcgamboa and domIOT patches).
+
+            Install it with `domiot emulator install`, which checks the archive against the checksum pinned in domIOT. By hand: unpack the archive of your system and give `bin/qemu-system-riscv32` to `domiot run --qemu`.
+
+            - `riscv32-softmmu`: ESP32-C3 (`qemu-system-riscv32`), the chip of domIOT's first milestones.
+            - `xtensa-softmmu`: ESP32 (`qemu-system-xtensa`).
+            - Platforms: Linux x86_64 (glibc 2.31 or newer), Windows x86_64 and, when its build ran, macOS on Apple Silicon. The Windows binaries are not signed yet: SmartScreen may warn on first start.

@@ -241,6 +241,9 @@ def test_orchestrated(qemu, flash, efuse):
         # Mail drops in at that exact time; the flap stays open afterwards
         m.set_pin(PIN_FLAP, True)
         m.expect(f"esp32c3_rtc_wake cause=gpio pins=0x{1 << PIN_FLAP:02x}")
+        wake = m.wait_event("DOMIOT_WAKE")["data"]
+        assert wake == {"cause": "gpio", "pins": 1 << PIN_FLAP, "deep": True,
+                        "clock-ns": gate}, wake
         m.resume()
         m.expect("[domiot] wake=gpio")
         m.expect("[domiot] event=courrier")
@@ -255,10 +258,14 @@ def test_orchestrated(qemu, flash, efuse):
         m.set_pin(PIN_FLAP, False)
         m.resume()
         m.expect("[domiot] wake=minuterie pending=0x00")
+        wake = m.wait_event("DOMIOT_WAKE")["data"]
+        assert wake == {"cause": "timer", "pins": 0, "deep": True, "clock-ns": deadline}, wake
+        assert m.rtc("wake-cause") == "timer"
         m.expect("[domiot] sleep=", forbid="[domiot] event=")  # nothing to send
         deadline, high, now = _asleep(m)
         assert high == (1 << PIN_FLAP) | (1 << PIN_DOOR), hex(high)
-        print("OK: pause on sleep, exact time gate, GPIO wake-up, no wake-up loop", flush=True)
+        print("OK: pause on sleep, exact time gate, GPIO wake-up, no wake-up loop, "
+              "DOMIOT_WAKE events", flush=True)
     finally:
         m.close()
 

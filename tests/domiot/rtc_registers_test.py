@@ -5,10 +5,12 @@ QEMU runs with the qtest accelerator: no CPU executes, the test writes the
 registers the way ESP-IDF does and moves the virtual clock itself, so each test
 takes milliseconds and is exactly repeatable.
 
-  timer         a deep sleep with the RTC alarm wakes the chip at the alarm, to the ns
+  timer         a deep sleep with the RTC alarm wakes the chip at the alarm, to the ns,
+                and sends DOMIOT_WAKE (cause timer) with that time
   ticks         RTC time is a whole number of RC_SLOW periods of 7350 ns
   calibration   the slow clock calibration is exact (no 60 ppm error)
-  gpio          a wake-up pin set from QMP ends the sleep and is reported
+  gpio          a wake-up pin set from QMP ends the sleep and is reported, also as
+                DOMIOT_WAKE (cause gpio, the pin) and in the wake-cause property
   reset         a reset during a sleep ends it, and the next sleep works
   snapshot      a sleep in progress survives migration to a file and back
   serial        each UART line comes as a DOMIOT_SERIAL QMP event with the virtual
@@ -175,10 +177,15 @@ def test_timer(qemu):
         assert deadline == alarm * PERIOD_NS, (deadline, alarm * PERIOD_NS)
         q.step(deadline - q.now() - 1)
         assert q.rtc("sleep-state") == "deep-sleep", "woke up 1 ns early"
+        assert q.rtc("wake-cause") == "none", q.rtc("wake-cause")
+        assert q.take_events() == [], "an event before the wake-up"
         q.step(1)
         assert q.rtc("sleep-state") == "awake", "not awake at the alarm"
         assert q.read(WAKEUP_CAUSE) & TIMER_TRIG, hex(q.read(WAKEUP_CAUSE))
-        print("OK: the RTC alarm wakes the chip at its exact time", flush=True)
+        wakes = [d for e, d in q.take_events() if e == "DOMIOT_WAKE"]
+        assert wakes == [{"cause": "timer", "pins": 0, "deep": True, "clock-ns": deadline}], wakes
+        assert q.rtc("wake-cause") == "timer", q.rtc("wake-cause")
+        print("OK: the RTC alarm wakes the chip at its exact time, and says so", flush=True)
     finally:
         q.close()
 
@@ -214,10 +221,14 @@ def test_gpio(qemu):
         assert q.rtc("wake-gpio-high") == 1 << 5, q.rtc("wake-gpio-high")
         q.step(10_000_000)
         assert q.rtc("sleep-state") == "deep-sleep"
+        when = q.now()
         q.qmp_cmd("qom-set", path="/machine/gpio", property="gpio5", value=True)
         assert q.rtc("sleep-state") == "awake"
         assert q.read(WAKEUP_CAUSE) & GPIO_TRIG, hex(q.read(WAKEUP_CAUSE))
         assert q.read(GPIO_WAKEUP) & 0x3F == 1 << 5, hex(q.read(GPIO_WAKEUP))
+        wakes = [d for e, d in q.take_events() if e == "DOMIOT_WAKE"]
+        assert wakes == [{"cause": "gpio", "pins": 1 << 5, "deep": True, "clock-ns": when}], wakes
+        assert q.rtc("wake-cause") == "gpio", q.rtc("wake-cause")
         print("OK: a wake-up pin set from QMP ends the sleep and is reported", flush=True)
     finally:
         q.close()
