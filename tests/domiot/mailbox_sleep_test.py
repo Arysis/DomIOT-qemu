@@ -453,7 +453,8 @@ class Broker:
 class Subscriber:
     def __init__(self, port):
         self.proc = subprocess.Popen(
-            ["mosquitto_sub", "-p", str(port), "-i", "domiot-test-sub", "-t", "#", "-v"],
+            # -R: not the retained messages that the earlier tests left there
+            ["mosquitto_sub", "-p", str(port), "-i", "domiot-test-sub", "-t", "#", "-v", "-R"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.messages = []
         threading.Thread(target=Broker._read, args=(self.proc, self.messages),
