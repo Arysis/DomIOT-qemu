@@ -1,0 +1,308 @@
+From 0f46f71ee426de95d680d08741278bca64598e03 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 23:06:18 +0000
+Subject: [PATCH] domIOT: redirect a guest address and port to a host address
+ and port
+
+---
+ src/libslirp.h   | 24 ++++++++++++-
+ src/libslirp.map |  5 +++
+ src/slirp.c      | 92 ++++++++++++++++++++++++++++++++++++++++++++++++
+ src/slirp.h      | 23 ++++++++++++
+ src/socket.c     | 25 +++++++++++++
+ src/tcp_input.c  |  3 +-
+ src/udp.c        |  3 +-
+ 7 files changed, 172 insertions(+), 3 deletions(-)
+
+diff --git a/src/libslirp.h b/src/libslirp.h
+index 9acdcee..53236f3 100644
+--- a/src/libslirp.h
++++ b/src/libslirp.h
+@@ -12,7 +12,10 @@
+ #include <in6addr.h>
+ #include <basetsd.h>
+ typedef SSIZE_T slirp_ssize_t;
+-#ifdef BUILDING_LIBSLIRP
++#if defined(LIBSLIRP_STATIC)
++/* domIOT: static library, as in later libslirp releases */
++# define SLIRP_EXPORT
++#elif defined(BUILDING_LIBSLIRP)
+ # define SLIRP_EXPORT __declspec(dllexport)
+ #else
+ # define SLIRP_EXPORT __declspec(dllimport)
+@@ -264,6 +267,25 @@ SLIRP_EXPORT
+ void slirp_socket_recv(Slirp *slirp, struct in_addr guest_addr, int guest_port,
+                        const uint8_t *buf, int size);
+ 
++/*
++ * domIOT: send what the guest sends to guest_addr:guest_port (TCP or UDP)
++ * to host_addr:host_port instead, with one host socket per guest
++ * connection, like any other outgoing connection. Unlike the other guest
++ * forwards, this also works in restricted mode, where it is the only way
++ * out. A guest_addr of 0.0.0.0 means the host's address on the virtual
++ * network. Ports are in host byte order. Returns 0, or -1 if a port is out
++ * of range or the forward already exists.
++ */
++SLIRP_EXPORT
++int slirp_add_redirect(Slirp *slirp, bool is_udp, struct in_addr guest_addr,
++                       int guest_port, struct in_addr host_addr,
++                       int host_port);
++
++/* domIOT: remove a forward added by slirp_add_redirect. */
++SLIRP_EXPORT
++int slirp_remove_redirect(Slirp *slirp, bool is_udp, struct in_addr guest_addr,
++                          int guest_port);
++
+ /* Remove entries added by slirp_add_exec, slirp_add_unix or slirp_add_guestfwd */
+ SLIRP_EXPORT
+ int slirp_remove_guestfwd(Slirp *slirp, struct in_addr guest_addr,
+diff --git a/src/libslirp.map b/src/libslirp.map
+index 3921f8a..54e6780 100644
+--- a/src/libslirp.map
++++ b/src/libslirp.map
+@@ -38,3 +38,8 @@ SLIRP_4.5 {
+ SLIRP_4.7 {
+     slirp_handle_timer;
+ } SLIRP_4.5;
++
++SLIRP_DOMIOT_1 {
++    slirp_add_redirect;
++    slirp_remove_redirect;
++} SLIRP_4.7;
+diff --git a/src/slirp.c b/src/slirp.c
+index f26c987..a76c0f6 100644
+--- a/src/slirp.c
++++ b/src/slirp.c
+@@ -728,6 +728,12 @@ Slirp *slirp_init(int restricted, bool in_enabled, struct in_addr vnetwork,
+ void slirp_cleanup(Slirp *slirp)
+ {
+     struct gfwd_list *e, *next;
++    struct slirp_redirect *r, *rnext;
++
++    for (r = slirp->redirect_list; r; r = rnext) {
++        rnext = r->next;
++        g_free(r);
++    }
+ 
+     for (e = slirp->guestfwd_list; e; e = next) {
+         next = e->ex_next;
+@@ -1134,6 +1140,8 @@ static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+             if (ah->ar_tip == slirp->vnameserver_addr.s_addr ||
+                 ah->ar_tip == slirp->vhost_addr.s_addr)
+                 goto arp_ok;
++            if (slirp_is_redirect_addr(slirp, (struct in_addr){ ah->ar_tip }))
++                goto arp_ok;
+             /* TODO: IPv6 */
+             for (ex_ptr = slirp->guestfwd_list; ex_ptr;
+                  ex_ptr = ex_ptr->ex_next) {
+@@ -1534,6 +1542,90 @@ int slirp_add_guestfwd(Slirp *slirp, SlirpWriteCb write_cb, void *opaque,
+     return 0;
+ }
+ 
++struct slirp_redirect *slirp_find_redirect(Slirp *slirp, bool is_udp,
++                                           struct in_addr addr, uint16_t port)
++{
++    struct slirp_redirect *r;
++
++    for (r = slirp->redirect_list; r; r = r->next) {
++        if (r->is_udp == is_udp && r->guest_addr.s_addr == addr.s_addr &&
++            r->guest_port == port) {
++            return r;
++        }
++    }
++    return NULL;
++}
++
++struct slirp_redirect *slirp_find_redirect_host(Slirp *slirp, bool is_udp,
++                                                struct in_addr addr,
++                                                uint16_t port)
++{
++    struct slirp_redirect *r;
++
++    for (r = slirp->redirect_list; r; r = r->next) {
++        if (r->is_udp == is_udp && r->host_addr.s_addr == addr.s_addr &&
++            r->host_port == port) {
++            return r;
++        }
++    }
++    return NULL;
++}
++
++bool slirp_is_redirect_addr(Slirp *slirp, struct in_addr addr)
++{
++    struct slirp_redirect *r;
++
++    for (r = slirp->redirect_list; r; r = r->next) {
++        if (r->guest_addr.s_addr == addr.s_addr) {
++            return true;
++        }
++    }
++    return false;
++}
++
++int slirp_add_redirect(Slirp *slirp, bool is_udp, struct in_addr guest_addr,
++                       int guest_port, struct in_addr host_addr, int host_port)
++{
++    struct slirp_redirect *r;
++
++    if (!guest_addr.s_addr) {
++        guest_addr = slirp->vhost_addr;
++    }
++    if (guest_port < 1 || guest_port > 65535 || host_port < 1 ||
++        host_port > 65535 ||
++        slirp_find_redirect(slirp, is_udp, guest_addr, htons(guest_port))) {
++        return -1;
++    }
++    r = g_new0(struct slirp_redirect, 1);
++    r->is_udp = is_udp;
++    r->guest_addr = guest_addr;
++    r->guest_port = htons(guest_port);
++    r->host_addr = host_addr;
++    r->host_port = htons(host_port);
++    r->next = slirp->redirect_list;
++    slirp->redirect_list = r;
++    return 0;
++}
++
++int slirp_remove_redirect(Slirp *slirp, bool is_udp, struct in_addr guest_addr,
++                          int guest_port)
++{
++    struct slirp_redirect **p, *r;
++
++    if (!guest_addr.s_addr) {
++        guest_addr = slirp->vhost_addr;
++    }
++    for (p = &slirp->redirect_list; (r = *p); p = &r->next) {
++        if (r->is_udp == is_udp && r->guest_addr.s_addr == guest_addr.s_addr &&
++            r->guest_port == htons(guest_port)) {
++            *p = r->next;
++            g_free(r);
++            return 0;
++        }
++    }
++    return -1;
++}
++
+ int slirp_remove_guestfwd(Slirp *slirp, struct in_addr guest_addr,
+                           int guest_port)
+ {
+diff --git a/src/slirp.h b/src/slirp.h
+index 1fe7293..65c6077 100644
+--- a/src/slirp.h
++++ b/src/slirp.h
+@@ -120,6 +120,16 @@ void ndp_table_add(Slirp *slirp, struct in6_addr ip_addr,
+ bool ndp_table_search(Slirp *slirp, struct in6_addr ip_addr,
+                       uint8_t out_ethaddr[ETH_ALEN]);
+ 
++/* domIOT: a guest address and port sent to a host address and port */
++struct slirp_redirect {
++    struct slirp_redirect *next;
++    bool is_udp;
++    struct in_addr guest_addr;
++    uint16_t guest_port; /* network byte order */
++    struct in_addr host_addr;
++    uint16_t host_port; /* network byte order */
++};
++
+ struct Slirp {
+     int cfg_version;
+ 
+@@ -146,6 +156,7 @@ struct Slirp {
+ 
+     int restricted;
+     struct gfwd_list *guestfwd_list;
++    struct slirp_redirect *redirect_list;
+ 
+     int if_mtu;
+     int if_mru;
+@@ -288,4 +299,16 @@ struct socket *slirp_find_ctl_socket(Slirp *slirp, struct in_addr guest_addr,
+ void slirp_send_packet_all(Slirp *slirp, const void *buf, size_t len);
+ void *slirp_timer_new(Slirp *slirp, SlirpTimerId id, void *cb_opaque);
+ 
++/* domIOT: the redirect for this guest destination, or NULL */
++struct slirp_redirect *slirp_find_redirect(Slirp *slirp, bool is_udp,
++                                           struct in_addr addr, uint16_t port);
++
++/* domIOT: the redirect whose host end is this address, or NULL */
++struct slirp_redirect *slirp_find_redirect_host(Slirp *slirp, bool is_udp,
++                                                struct in_addr addr,
++                                                uint16_t port);
++
++/* domIOT: whether any redirect uses this guest address */
++bool slirp_is_redirect_addr(Slirp *slirp, struct in_addr addr);
++
+ #endif
+diff --git a/src/socket.c b/src/socket.c
+index fb9c019..2090be9 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -953,6 +953,19 @@ void sofwdrain(struct socket *so)
+ 
+ static bool sotranslate_out4(Slirp *s, struct socket *so, struct sockaddr_in *sin)
+ {
++    struct slirp_redirect *r =
++        slirp_find_redirect(s, so->so_type == IPPROTO_UDP, so->so_faddr,
++                            so->so_fport);
++    if (r) {
++        sin->sin_addr = r->host_addr;
++        sin->sin_port = r->host_port;
++        return true;
++    }
++    if (s->restricted) {
++        /* domIOT: in restricted mode, only redirects leave the guest */
++        return false;
++    }
++
+     if (!s->disable_dns && so->so_faddr.s_addr == s->vnameserver_addr.s_addr) {
+         return so->so_fport == htons(53) && get_dns_addr(&sin->sin_addr) >= 0;
+     }
+@@ -1025,6 +1038,18 @@ void sotranslate_in(struct socket *so, struct sockaddr_storage *addr)
+ 
+     switch (addr->ss_family) {
+     case AF_INET:
++        if (so->so_type == IPPROTO_UDP) {
++            /* domIOT: a reply from a redirect's host end comes from the
++             * guest address and port that the guest wrote to */
++            struct slirp_redirect *r =
++                slirp_find_redirect_host(slirp, true, sin->sin_addr,
++                                         sin->sin_port);
++            if (r) {
++                sin->sin_addr = r->guest_addr;
++                sin->sin_port = r->guest_port;
++                break;
++            }
++        }
+         if ((so->so_faddr.s_addr & slirp->vnetwork_mask.s_addr) ==
+             slirp->vnetwork_addr.s_addr) {
+             uint32_t inv_mask = ~slirp->vnetwork_mask.s_addr;
+diff --git a/src/tcp_input.c b/src/tcp_input.c
+index ecca972..fa72e5c 100644
+--- a/src/tcp_input.c
++++ b/src/tcp_input.c
+@@ -412,7 +412,8 @@ findso:
+                     break;
+                 }
+             }
+-            if (!ex_ptr) {
++            if (!ex_ptr && !slirp_find_redirect(slirp, false, ti->ti_dst,
++                                                ti->ti_dport)) {
+                 goto dropwithreset;
+             }
+         }
+diff --git a/src/udp.c b/src/udp.c
+index 1693ad3..98a5e54 100644
+--- a/src/udp.c
++++ b/src/udp.c
+@@ -163,7 +163,8 @@ void udp_input(register struct mbuf *m, int iphlen)
+         goto bad;
+     }
+ 
+-    if (slirp->restricted) {
++    if (slirp->restricted &&
++        !slirp_find_redirect(slirp, true, ip->ip_dst, uh->uh_dport)) {
+         goto bad;
+     }
+ 
+-- 
+2.43.0
+

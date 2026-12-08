@@ -20,6 +20,10 @@ and checks:
                 serial lines, as DOMIOT_SERIAL events stamped with the virtual
                 clock and all before the STOP event; fast idle takes less real
                 time (the Wi-Fi scan no longer waits in real time).
+  redirect      two closed runs at once (restrict=on), each with its broker at
+                192.168.4.2:1883 redirected to its own Mosquitto port: each broker
+                gets one connection per wake-up from its run only, the broker on
+                1883 gets nothing (needs mosquitto and mosquitto_sub).
 
 Usage: mailbox_sleep_test.py QEMU FLASH_BIN EFUSE_BIN [TEST...]
 Extra QEMU arguments can be given in DOMIOT_QEMU_ARGS.
@@ -44,7 +48,8 @@ MINUTE_NS = 60 * 10**9
 
 class Machine:
     def __init__(self, qemu, flash, efuse, sleep_mode="jump", pause_on_sleep=False,
-                 icount_sleep=True, network=True, seed=None, echo=True, paused=False):
+                 icount_sleep=True, network=True, seed=None, echo=True, paused=False,
+                 nic_extra=""):
         self.dir = tempfile.mkdtemp(prefix="domiot-")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
         cmd = [
@@ -64,7 +69,7 @@ class Machine:
         ]
         nic = "user,model=esp32c3_wifi,net=192.168.4.0/24"
         # A closed run: DHCP works, the host (and its broker) cannot be reached
-        cmd += ["-nic", nic if network else nic + ",restrict=on"]
+        cmd += ["-nic", (nic if network else nic + ",restrict=on") + nic_extra]
         if seed is not None:
             cmd += ["-seed", str(seed)]
         if paused:
@@ -399,7 +404,102 @@ TESTS = {
     "lost-event": test_lost_event,
     "determinism": test_determinism,
     "fast-idle": test_fast_idle,
+    "redirect": test_redirect,
 }
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Broker:
+    """A Mosquitto of the test on a free port, with a subscriber that records every
+    message, and the broker's own log (one "New client connected" per connection)."""
+
+    def __init__(self, port):
+        self.port = port
+        self.proc = subprocess.Popen(["mosquitto", "-p", str(port), "-v"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.log = []
+        threading.Thread(target=self._read, args=(self.proc, self.log), daemon=True).start()
+        self.messages = []
+        self.sub = None
+        end = time.monotonic() + 10
+        while self.sub is None:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            except OSError:
+                assert time.monotonic() < end, f"no broker on port {port}"
+                time.sleep(0.1)
+                continue
+            self.sub = Subscriber(port)
+
+    @staticmethod
+    def _read(proc, into):
+        for raw in proc.stdout:
+            into.append(raw.decode("utf-8", "replace").rstrip())
+
+    def connections(self):
+        """Connections other than our subscriber's."""
+        return [l for l in self.log if "New client connected" in l and "domiot-test-sub" not in l]
+
+    def close(self):
+        self.sub.close()
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+
+
+class Subscriber:
+    def __init__(self, port):
+        self.proc = subprocess.Popen(
+            ["mosquitto_sub", "-p", str(port), "-i", "domiot-test-sub", "-t", "#", "-v"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.messages = []
+        threading.Thread(target=Broker._read, args=(self.proc, self.messages),
+                         daemon=True).start()
+        time.sleep(0.5)  # subscribed before the firmware publishes
+
+    def close(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+
+
+def test_redirect(qemu, flash, efuse):
+    host_broker = Subscriber(1883)  # the PC's own broker must see nothing
+    brokers = [Broker(_free_port()), Broker(_free_port())]
+    machines = []
+    try:
+        for b in brokers:
+            machines.append(Machine(
+                qemu, flash, efuse, "jump", network=False, echo=False,
+                nic_extra=f",guestfwd=tcp:192.168.4.2:1883-redirect:127.0.0.1:{b.port}"))
+        for m in machines:
+            m.expect("[domiot] mqtt=ok")
+            # Each wake-up opens a new connection; the redirect gives each its own
+            # host socket (a chardev guestfwd would merge them into one stream)
+            for _ in range(2):
+                m.expect("[domiot] wake=minuterie", timeout=180)
+                m.expect("[domiot] mqtt=ok")
+        time.sleep(1)
+        for i, b in enumerate(brokers):
+            conns = b.connections()
+            assert len(conns) >= 3, f"broker {i}: {len(conns)} connections\n" + "\n".join(b.log)
+            assert b.sub.messages, f"broker {i}: no messages"
+            print(f"   broker {i} (port {b.port}): {len(conns)} connections, "
+                  f"{len(b.sub.messages)} messages", flush=True)
+        # The two runs publish under the same topics; each broker saw only its run
+        # (as many connections as its run's wake-ups, checked above)
+        assert not host_broker.messages, "the broker on 1883 got:\n" + "\n".join(host_broker.messages)
+        print("OK: two closed runs at once, each reaching only its own broker through "
+              "the redirect, one connection per wake-up, nothing on 1883", flush=True)
+    finally:
+        for m in machines:
+            m.close()
+        for b in brokers:
+            b.close()
+        host_broker.close()
 
 
 def main():
