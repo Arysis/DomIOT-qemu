@@ -1,0 +1,568 @@
+/*
+ * domIOT bridge: the orchestrator drives the machine over one socket, one JSON
+ * object per line (ADR 0011 of domIOT, version 1).
+ *
+ *   -chardev socket,id=domiot,host=127.0.0.1,port=PORT,nodelay=on
+ *   -object domiot-bridge,id=bridge,chardev=domiot
+ *
+ * domIOT listens; QEMU connects and says hello first:
+ *
+ *   {"msg":"hello","bridge":"domiot","version":1,"machine":"esp32c3-picsimlab",
+ *    "features":["run_until","sleep","pins","serial","power","adc"]}
+ *
+ * The machine to domIOT, every time "t" in ns of the virtual clock:
+ *   serial  {"t","uart","line","eol"}       a line the firmware wrote (eol false:
+ *                                           unfinished when the machine stopped)
+ *   wake    {"t","cause","pins","deep"}     the RTC woke the chip
+ *   pin     {"t","gpio","level"}            an output pin changed
+ *   power   {"t","cpu","radio"}             run|sleep, on|off
+ *   stop    {"t","gate","sleep","wake_at","gpio_high","gpio_low"}
+ *           the machine paused: at a time gate ("gate" counts the gates fired
+ *           so far) or as the chip fell asleep (pause-on-sleep); every line,
+ *           wake-up and pin change before the pause comes before it
+ *   reply   {"id","value"} or {"id","error"}
+ *   error   {"text"}                        a message without an id went wrong
+ *
+ * domIOT to the machine:
+ *   hello      {"version"}
+ *   setup      {"fast_idle"}                and the serial lines go to the bridge
+ *   run_until  {"t"}                        arm the time gate at t (left out:
+ *                                           keep it), then resume
+ *   pin_in     {"gpio","level"}             drive an input pin
+ *   adc_in     {"channel","raw"}            an ADC channel's raw reading
+ *   query      {"id","what"}                clock | net_time | fired
+ *   quit       {}
+ *
+ * QMP keeps working beside the bridge, for debugging. The bridge closing ends
+ * QEMU, as the orchestrator is gone.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 or
+ * (at your option) any later version.
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qapi/qmp/qdict.h"
+#include "qapi/qmp/qjson.h"
+#include "qapi/qmp/qlist.h"
+#include "qapi/qmp/qnum.h"
+#include "qapi/qmp/qbool.h"
+#include "qapi/qmp/qstring.h"
+#include "qapi/qmp/qnull.h"
+#include "qom/qom-qobject.h"
+#include "qapi/qapi-commands-control.h"
+#include "qapi/qapi-commands-misc.h"
+#include "qemu/error-report.h"
+#include "qemu/timer.h"
+#include "qom/object.h"
+#include "qom/object_interfaces.h"
+#include "chardev/char-fe.h"
+#include "hw/boards.h"
+#include "sysemu/cpu-timers.h"
+#include "sysemu/runstate.h"
+#include "hw/misc/domiot_bridge.h"
+#include "hw/misc/domiot_serial.h"
+
+OBJECT_DECLARE_SIMPLE_TYPE(DomiotBridge, DOMIOT_BRIDGE)
+
+#define DOMIOT_BRIDGE_PINS 64
+#define DOMIOT_BRIDGE_MAX_LINE (64 * 1024)
+
+struct DomiotBridge {
+    Object parent_obj;
+    char *chr_name;
+    CharBackend chr;
+    bool connected;
+    GString *in;
+    VMChangeStateEntry *vm_state;
+    int8_t pins[DOMIOT_BRIDGE_PINS];
+    bool cpu_running;
+    bool radio_on;
+};
+
+static DomiotBridge *the_bridge;
+static void (*adc_handler)(int channel, int raw);
+static int adc_channels;
+
+/* --- Sending ------------------------------------------------------------- */
+
+static void domiot_bridge_send(DomiotBridge *b, QDict *msg)
+{
+    GString *json;
+
+    if (b->connected) {
+        json = qobject_to_json(QOBJECT(msg));
+        g_string_append_c(json, '\n');
+        qemu_chr_fe_write_all(&b->chr, (const uint8_t *)json->str, json->len);
+        g_string_free(json, true);
+    }
+    qobject_unref(msg);
+}
+
+static QDict *domiot_bridge_msg(const char *kind)
+{
+    QDict *msg = qdict_new();
+
+    qdict_put_str(msg, "msg", kind);
+    return msg;
+}
+
+static QDict *domiot_bridge_event(const char *kind, int64_t t_ns)
+{
+    QDict *msg = domiot_bridge_msg(kind);
+
+    qdict_put_int(msg, "t", t_ns);
+    return msg;
+}
+
+static int64_t domiot_bridge_now(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+bool domiot_bridge_active(void)
+{
+    return the_bridge && the_bridge->connected;
+}
+
+bool domiot_bridge_serial(int uart, int64_t t_ns, const char *line, bool eol)
+{
+    QDict *msg;
+
+    if (!domiot_bridge_active()) {
+        return false;
+    }
+    msg = domiot_bridge_event("serial", t_ns);
+    qdict_put_int(msg, "uart", uart);
+    qdict_put_str(msg, "line", line);
+    qdict_put_bool(msg, "eol", eol);
+    domiot_bridge_send(the_bridge, msg);
+    return true;
+}
+
+void domiot_bridge_wake(const char *cause, uint32_t pins, bool deep, int64_t t_ns)
+{
+    QDict *msg;
+
+    if (!domiot_bridge_active()) {
+        return;
+    }
+    msg = domiot_bridge_event("wake", t_ns);
+    qdict_put_str(msg, "cause", cause);
+    qdict_put_int(msg, "pins", pins);
+    qdict_put_bool(msg, "deep", deep);
+    domiot_bridge_send(the_bridge, msg);
+}
+
+void domiot_bridge_pin(int gpio, int level)
+{
+    DomiotBridge *b = the_bridge;
+    QDict *msg;
+
+    level = !!level;
+    if (!domiot_bridge_active() || gpio < 0 || gpio >= DOMIOT_BRIDGE_PINS ||
+        b->pins[gpio] == level) {
+        return;
+    }
+    b->pins[gpio] = level;
+    msg = domiot_bridge_event("pin", domiot_bridge_now());
+    qdict_put_int(msg, "gpio", gpio);
+    qdict_put_int(msg, "level", level);
+    domiot_bridge_send(b, msg);
+}
+
+static void domiot_bridge_power(DomiotBridge *b)
+{
+    QDict *msg = domiot_bridge_event("power", domiot_bridge_now());
+
+    qdict_put_str(msg, "cpu", b->cpu_running ? "run" : "sleep");
+    qdict_put_str(msg, "radio", b->radio_on ? "on" : "off");
+    domiot_bridge_send(b, msg);
+}
+
+void domiot_bridge_cpu(bool running)
+{
+    DomiotBridge *b = the_bridge;
+
+    if (!domiot_bridge_active() || b->cpu_running == running) {
+        return;
+    }
+    b->cpu_running = running;
+    if (!running) {
+        b->radio_on = false;  /* asleep, the radio is off */
+    }
+    domiot_bridge_power(b);
+}
+
+void domiot_bridge_radio(bool on)
+{
+    DomiotBridge *b = the_bridge;
+
+    if (!domiot_bridge_active() || b->radio_on == on) {
+        return;
+    }
+    b->radio_on = on;
+    domiot_bridge_power(b);
+}
+
+void domiot_bridge_set_adc_handler(void (*set)(int channel, int raw), int channels)
+{
+    adc_handler = set;
+    adc_channels = channels;
+}
+
+/* --- Reading the machine's state -------------------------------------------- */
+
+static Object *domiot_bridge_find(const char *path)
+{
+    return object_resolve_path(path, NULL);
+}
+
+static uint64_t domiot_bridge_fired(void)
+{
+    Object *gate = domiot_bridge_find("/machine/timegate");
+
+    return gate ? object_property_get_uint(gate, "fired", NULL) : 0;
+}
+
+/* The machine paused: what it wrote so far, then why */
+static void domiot_bridge_vm_state(void *opaque, bool running, RunState state)
+{
+    DomiotBridge *b = opaque;
+    Object *rtc;
+    QDict *msg;
+
+    if (running || !b->connected || state == RUN_STATE_SHUTDOWN) {
+        return;
+    }
+    domiot_serial_flush();
+    msg = domiot_bridge_event("stop", domiot_bridge_now());
+    qdict_put_int(msg, "gate", domiot_bridge_fired());
+    rtc = domiot_bridge_find("/machine/rtccntl");
+    if (rtc) {
+        g_autofree char *sleep = object_property_get_str(rtc, "sleep-state", NULL);
+
+        qdict_put_str(msg, "sleep", sleep ? sleep : "awake");
+        qdict_put_int(msg, "wake_at", object_property_get_int(rtc, "wake-deadline-ns", NULL));
+        qdict_put_int(msg, "gpio_high", object_property_get_uint(rtc, "wake-gpio-high", NULL));
+        qdict_put_int(msg, "gpio_low", object_property_get_uint(rtc, "wake-gpio-low", NULL));
+    }
+    domiot_bridge_send(b, msg);
+}
+
+/* --- Messages from domIOT ------------------------------------------------------ */
+
+static void domiot_bridge_answer(DomiotBridge *b, QDict *in, Error *err, QObject *value)
+{
+    QObject *id = qdict_get(in, "id");
+    QDict *msg;
+
+    if (!id) {
+        if (err) {
+            msg = domiot_bridge_msg("error");
+            qdict_put_str(msg, "text", error_get_pretty(err));
+            domiot_bridge_send(b, msg);
+        }
+        error_free(err);
+        qobject_unref(value);
+        return;
+    }
+    msg = domiot_bridge_msg("reply");
+    qdict_put_obj(msg, "id", qobject_ref(id));
+    if (err) {
+        qdict_put_str(msg, "error", error_get_pretty(err));
+        error_free(err);
+        qobject_unref(value);
+    } else {
+        qdict_put_obj(msg, "value", value ? value : QOBJECT(qnull()));
+    }
+    domiot_bridge_send(b, msg);
+}
+
+static void domiot_bridge_set(const char *path, const char *prop, QObject *value,
+                              Error **errp)
+{
+    Object *obj = domiot_bridge_find(path);
+
+    if (!obj) {
+        error_setg(errp, "this machine has no %s", path);
+        return;
+    }
+    object_property_set_qobject(obj, prop, value, errp);
+}
+
+static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
+{
+    const char *kind = qdict_get_try_str(in, "msg");
+    QObject *value = NULL;
+    Error *err = NULL;
+
+    if (!kind) {
+        error_setg(&err, "a message without \"msg\"");
+    } else if (!strcmp(kind, "hello")) {
+        if (qdict_get_try_int(in, "version", -1) != DOMIOT_BRIDGE_VERSION) {
+            error_setg(&err, "this emulator speaks bridge version %d",
+                       DOMIOT_BRIDGE_VERSION);
+        }
+    } else if (!strcmp(kind, "setup")) {
+        QBool *fast = qbool_from_bool(qdict_get_try_bool(in, "fast_idle", false));
+
+        domiot_serial_set_events(true);
+        domiot_bridge_set("/machine/timegate", "fast-idle", QOBJECT(fast), &err);
+        qobject_unref(fast);
+    } else if (!strcmp(kind, "run_until")) {
+        QObject *t = qdict_get(in, "t");
+
+        if (t && qobject_type(t) != QTYPE_QNULL) {
+            domiot_bridge_set("/machine/timegate", "deadline-ns", t, &err);
+        }
+        if (!err && !runstate_is_running()) {
+            qmp_cont(&err);
+        }
+    } else if (!strcmp(kind, "pin_in")) {
+        int64_t gpio = qdict_get_try_int(in, "gpio", -1);
+        QBool *level = qbool_from_bool(qdict_get_try_int(in, "level", 0) != 0);
+        g_autofree char *prop = g_strdup_printf("gpio%" PRId64, gpio);
+
+        domiot_bridge_set("/machine/gpio", prop, QOBJECT(level), &err);
+        qobject_unref(level);
+    } else if (!strcmp(kind, "adc_in")) {
+        int64_t channel = qdict_get_try_int(in, "channel", -1);
+        int64_t raw = qdict_get_try_int(in, "raw", -1);
+
+        if (!adc_handler) {
+            error_setg(&err, "this machine has no ADC for the bridge");
+        } else if (channel < 0 || channel >= adc_channels) {
+            error_setg(&err, "no ADC channel %" PRId64 " (0 to %d)", channel,
+                       adc_channels - 1);
+        } else if (raw < 0 || raw > 4095) {
+            error_setg(&err, "an ADC reading is 0 to 4095, not %" PRId64, raw);
+        } else {
+            adc_handler(channel, raw);
+        }
+    } else if (!strcmp(kind, "query")) {
+        const char *what = qdict_get_try_str(in, "what");
+
+        if (!what) {
+            error_setg(&err, "query what?");
+        } else if (!strcmp(what, "clock")) {
+            value = QOBJECT(qnum_from_int(domiot_bridge_now()));
+        } else if (!strcmp(what, "net_time")) {
+            value = QOBJECT(qnum_from_int(cpu_virtual_clock_last_net_activity()));
+        } else if (!strcmp(what, "fired")) {
+            value = QOBJECT(qnum_from_uint(domiot_bridge_fired()));
+        } else {
+            error_setg(&err, "no such query: %s", what);
+        }
+    } else if (!strcmp(kind, "quit")) {
+        qmp_quit(&err);
+    } else {
+        error_setg(&err, "unknown message \"%s\"", kind);
+    }
+    domiot_bridge_answer(b, in, err, value);
+}
+
+static void domiot_bridge_line(DomiotBridge *b, const char *line)
+{
+    Error *err = NULL;
+    QObject *obj;
+    QDict *in;
+
+    if (!*line) {
+        return;
+    }
+    obj = qobject_from_json(line, &err);
+    in = obj ? qobject_to(QDict, obj) : NULL;
+    if (!in) {
+        QDict *msg = domiot_bridge_msg("error");
+
+        qdict_put_str(msg, "text", err ? error_get_pretty(err) : "not a JSON object");
+        domiot_bridge_send(b, msg);
+        error_free(err);
+        qobject_unref(obj);
+        return;
+    }
+    domiot_bridge_handle(b, in);
+    qobject_unref(in);
+}
+
+static int domiot_bridge_can_read(void *opaque)
+{
+    return 4096;
+}
+
+static void domiot_bridge_read(void *opaque, const uint8_t *buf, int size)
+{
+    DomiotBridge *b = opaque;
+    char *nl;
+
+    g_string_append_len(b->in, (const char *)buf, size);
+    while ((nl = memchr(b->in->str, '\n', b->in->len))) {
+        g_autofree char *line = g_strndup(b->in->str, nl - b->in->str);
+
+        g_string_erase(b->in, 0, nl - b->in->str + 1);
+        domiot_bridge_line(b, line);
+    }
+    if (b->in->len > DOMIOT_BRIDGE_MAX_LINE) {
+        error_report("domiot-bridge: a line longer than %d bytes, dropped",
+                     DOMIOT_BRIDGE_MAX_LINE);
+        g_string_truncate(b->in, 0);
+    }
+}
+
+static void domiot_bridge_hello(DomiotBridge *b)
+{
+    static const char *const features[] = {
+        "run_until", "sleep", "pins", "serial", "power", "adc",
+    };
+    QDict *msg = domiot_bridge_msg("hello");
+    QList *list = qlist_new();
+    MachineState *ms = current_machine;
+
+    qdict_put_str(msg, "bridge", "domiot");
+    qdict_put_int(msg, "version", DOMIOT_BRIDGE_VERSION);
+    if (ms) {
+        qdict_put_str(msg, "machine", MACHINE_GET_CLASS(ms)->name);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(features); i++) {
+        qlist_append_str(list, features[i]);
+    }
+    qdict_put(msg, "features", list);
+    domiot_bridge_send(b, msg);
+}
+
+static void domiot_bridge_event_cb(void *opaque, QEMUChrEvent event)
+{
+    DomiotBridge *b = opaque;
+
+    switch (event) {
+    case CHR_EVENT_OPENED:
+        if (!b->connected) {
+            b->connected = true;
+            domiot_bridge_hello(b);
+        }
+        break;
+    case CHR_EVENT_CLOSED:
+        if (b->connected) {
+            b->connected = false;
+            /* The orchestrator is gone: nobody drives this machine any more */
+            qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* --- The object ------------------------------------------------------------------- */
+
+static void domiot_bridge_complete(UserCreatable *uc, Error **errp)
+{
+    DomiotBridge *b = DOMIOT_BRIDGE(uc);
+    Chardev *chr;
+
+    if (the_bridge) {
+        error_setg(errp, "there can be only one domiot-bridge");
+        return;
+    }
+    if (!b->chr_name) {
+        error_setg(errp, "domiot-bridge needs a chardev");
+        return;
+    }
+    chr = qemu_chr_find(b->chr_name);
+    if (!chr) {
+        error_setg(errp, "domiot-bridge: no chardev '%s'", b->chr_name);
+        return;
+    }
+    if (!qemu_chr_fe_init(&b->chr, chr, errp)) {
+        return;
+    }
+    the_bridge = b;
+    b->vm_state = qemu_add_vm_change_state_handler(domiot_bridge_vm_state, b);
+    /*
+     * The main loop of this fork polls a private GLib context, the main
+     * thread's default (util/main-loop.c), not GLib's global one
+     */
+    qemu_chr_fe_set_handlers(&b->chr, domiot_bridge_can_read, domiot_bridge_read,
+                             domiot_bridge_event_cb, NULL, b,
+                             g_main_context_get_thread_default(), true);
+}
+
+static char *domiot_bridge_get_chardev(Object *obj, Error **errp)
+{
+    return g_strdup(DOMIOT_BRIDGE(obj)->chr_name);
+}
+
+static void domiot_bridge_set_chardev(Object *obj, const char *value, Error **errp)
+{
+    DomiotBridge *b = DOMIOT_BRIDGE(obj);
+
+    if (qemu_chr_fe_backend_connected(&b->chr)) {
+        error_setg(errp, "the bridge's chardev can no longer be changed");
+        return;
+    }
+    g_free(b->chr_name);
+    b->chr_name = g_strdup(value);
+}
+
+static void domiot_bridge_init(Object *obj)
+{
+    DomiotBridge *b = DOMIOT_BRIDGE(obj);
+
+    b->in = g_string_new(NULL);
+    b->cpu_running = true;
+    memset(b->pins, -1, sizeof(b->pins));
+}
+
+static void domiot_bridge_finalize(Object *obj)
+{
+    DomiotBridge *b = DOMIOT_BRIDGE(obj);
+
+    if (the_bridge == b) {
+        the_bridge = NULL;
+    }
+    if (b->vm_state) {
+        qemu_del_vm_change_state_handler(b->vm_state);
+    }
+    qemu_chr_fe_deinit(&b->chr, false);
+    g_string_free(b->in, true);
+    g_free(b->chr_name);
+}
+
+static bool domiot_bridge_can_be_deleted(UserCreatable *uc)
+{
+    return false;
+}
+
+static void domiot_bridge_class_init(ObjectClass *oc, void *data)
+{
+    UserCreatableClass *ucc = USER_CREATABLE_CLASS(oc);
+
+    ucc->complete = domiot_bridge_complete;
+    ucc->can_be_deleted = domiot_bridge_can_be_deleted;
+    object_class_property_add_str(oc, "chardev", domiot_bridge_get_chardev,
+                                  domiot_bridge_set_chardev);
+    object_class_property_set_description(oc, "chardev",
+        "The socket to the orchestrator (one JSON object per line)");
+}
+
+static const TypeInfo domiot_bridge_info = {
+    .name = TYPE_DOMIOT_BRIDGE,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(DomiotBridge),
+    .instance_init = domiot_bridge_init,
+    .instance_finalize = domiot_bridge_finalize,
+    .class_init = domiot_bridge_class_init,
+    .interfaces = (InterfaceInfo[]) {
+        { TYPE_USER_CREATABLE },
+        { }
+    },
+};
+
+static void domiot_bridge_register_types(void)
+{
+    type_register_static(&domiot_bridge_info);
+}
+
+type_init(domiot_bridge_register_types)

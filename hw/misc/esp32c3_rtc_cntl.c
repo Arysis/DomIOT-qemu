@@ -25,6 +25,7 @@
 #include "qapi/visitor.h"
 #include "qapi/qapi-events-domiot.h"
 #include "hw/misc/domiot_timegate.h"
+#include "hw/misc/domiot_bridge.h"
 #include "migration/vmstate.h"
 #include "trace.h"
 
@@ -174,6 +175,9 @@ static void esp32c3_rtc_wake(ESP32C3RtcCntlState *s, uint32_t cause, uint32_t pi
     qapi_event_send_domiot_wake(cause == ESP32C3_RTC_TIMER_TRIG_EN ? DOMIOT_WAKE_CAUSE_TIMER
                                                                    : DOMIOT_WAKE_CAUSE_GPIO,
                                 pins, s->deep_sleep, esp32c3_rtc_now_ns(s));
+    domiot_bridge_wake(cause == ESP32C3_RTC_TIMER_TRIG_EN ? "timer" : "gpio", pins,
+                       s->deep_sleep, esp32c3_rtc_now_ns(s));
+    domiot_bridge_cpu(true);
 
     if (s->deep_sleep) {
         /* The digital core restarts; RTC registers and RTC memory are kept */
@@ -283,6 +287,7 @@ static void esp32c3_rtc_sleep_start(ESP32C3RtcCntlState *s)
                          "wake-up is not emulated and it has no test");
     }
 
+    domiot_bridge_cpu(false);
     if (pins) {
         /* A wake-up pin is already at its level: the chip wakes up at once */
         esp32c3_rtc_wake(s, ESP32C3_RTC_GPIO_TRIG_EN, pins);

@@ -904,6 +904,19 @@
   'data': { '*opened': { 'type': 'bool', 'features': ['deprecated'] } } }
 
 ##
+# @DomiotBridgeProperties:
+#
+# Properties for domiot-bridge objects (domIOT's orchestrator link).
+#
+# @chardev: the name of the socket character device to the
+#     orchestrator
+#
+# Since: 9.2
+##
+{ 'struct': 'DomiotBridgeProperties',
+  'data': { 'chardev': 'str' } }
+
+##
 # @RngEgdProperties:
 #
 # Properties for rng-egd objects.
@@ -1097,6 +1110,7 @@
     { 'name': 'cryptodev-vhost-user',
       'if': 'CONFIG_VHOST_CRYPTO' },
     'dbus-vmstate',
+    'domiot-bridge',
     'filter-buffer',
     'filter-dump',
     'filter-mirror',
@@ -1172,6 +1186,7 @@
       'cryptodev-vhost-user':       { 'type': 'CryptodevVhostUserProperties',
                                       'if': 'CONFIG_VHOST_CRYPTO' },
       'dbus-vmstate':               'DBusVMStateProperties',
+      'domiot-bridge':              'DomiotBridgeProperties',
       'filter-buffer':              'FilterBufferProperties',
       'filter-dump':                'FilterDumpProperties',
       'filter-mirror':              'FilterMirrorProperties',

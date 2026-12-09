@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""domIOT: the domiot-bridge object without firmware (ADR 0011 of domIOT).
+
+An empty flash: the ROM prints its banner and "invalid header" lines for ever,
+which is enough to check the protocol itself:
+
+  - QEMU connects and says hello first (version 1, the machine, the features);
+  - queries answer with their id; a message without an id that fails comes
+    back as an error message; unknown messages and bad JSON are errors too;
+  - setup turns the serial lines into serial messages stamped with the clock;
+  - run_until arms the time gate and resumes: the stop message comes at the
+    exact time, after every serial line written before it;
+  - pin_in and adc_in are checked (GPIO number, ADC channel and 0..4095);
+  - quit ends QEMU, and so does closing the socket.
+
+Usage: bridge_test.py QEMU
+Extra QEMU arguments can be given in DOMIOT_QEMU_ARGS.
+"""
+
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+
+SECOND = 10**9
+
+
+def start(qemu):
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    folder = tempfile.mkdtemp(prefix="domiot-bridge-")
+    flash, efuse = os.path.join(folder, "flash.bin"), os.path.join(folder, "efuse.bin")
+    with open(flash, "wb") as f:
+        f.write(b"\xff" * (4 << 20))
+    with open(efuse, "wb") as f:
+        f.write(bytes(1024))
+    cmd = [
+        qemu, "-M", "esp32c3-picsimlab", "-S", "-display", "none", "-serial", "null",
+        "-monitor", "none", "-icount", "shift=3,align=off,sleep=on", "-nic", "none",
+        "-drive", f"file={flash},if=mtd,format=raw,snapshot=on",
+        "-drive", f"file={efuse},if=none,format=raw,id=efuse,snapshot=on",
+        "-global", "driver=nvram.esp32c3.efuse,property=drive,value=efuse",
+        "-global", "driver=timer.esp32c3.timg,property=wdt_disable,value=true",
+        "-chardev", f"socket,id=domiot,host=127.0.0.1,port={port},nodelay=on",
+        "-object", "domiot-bridge,id=bridge,chardev=domiot",
+    ]
+    # For example "-L dir" when the ROM files are not next to the binary
+    cmd += shlex.split(os.environ.get("DOMIOT_QEMU_ARGS", ""))
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+    server.settimeout(30)
+    try:
+        sock, _ = server.accept()
+    except TimeoutError:
+        proc.kill()
+        raise AssertionError("QEMU did not connect to the bridge") from None
+    finally:
+        server.close()
+    sock.settimeout(30)
+    return proc, sock, sock.makefile("rw", encoding="utf-8", newline="\n")
+
+
+def send(f, kind, **fields):
+    f.write(json.dumps({"msg": kind, **fields}) + "\n")
+    f.flush()
+
+
+def read(f, skip_serial=True, seen=None):
+    while True:
+        msg = json.loads(f.readline())
+        if msg["msg"] == "serial" and skip_serial:
+            if seen is not None:
+                seen.append(msg)
+            continue
+        return msg
+
+
+def main():
+    qemu = sys.argv[1]
+    proc, sock, f = start(qemu)
+    try:
+        hello = read(f)
+        assert hello["msg"] == "hello" and hello["bridge"] == "domiot", hello
+        assert hello["version"] == 1 and hello["machine"] == "esp32c3-picsimlab", hello
+        assert {"run_until", "sleep", "pins", "serial", "power", "adc"} <= set(hello["features"])
+        send(f, "hello", version=1)
+
+        send(f, "query", id=1, what="clock")
+        assert read(f) == {"msg": "reply", "id": 1, "value": 0}
+        send(f, "query", id="two", what="net_time")
+        assert read(f) == {"msg": "reply", "id": "two", "value": -1}
+        send(f, "query", id=3, what="time of day")
+        assert read(f)["error"] == "no such query: time of day"
+        send(f, "hello", version=2)
+        assert read(f) == {"msg": "error", "text": "this emulator speaks bridge version 1"}
+        send(f, "teleport")
+        assert read(f) == {"msg": "error", "text": 'unknown message "teleport"'}
+        f.write("{not json\n")
+        f.flush()
+        assert read(f)["msg"] == "error"
+
+        send(f, "pin_in", id=4, gpio=3, level=1)
+        assert read(f) == {"msg": "reply", "id": 4, "value": None}
+        send(f, "pin_in", id=5, gpio=99, level=1)
+        assert "error" in read(f)
+        send(f, "adc_in", id=6, channel=4, raw=4095)
+        assert read(f) == {"msg": "reply", "id": 6, "value": None}
+        send(f, "adc_in", id=7, channel=5, raw=1)
+        assert read(f)["error"] == "no ADC channel 5 (0 to 4)"
+        send(f, "adc_in", id=8, channel=0, raw=4096)
+        assert read(f)["error"] == "an ADC reading is 0 to 4095, not 4096"
+
+        send(f, "setup", fast_idle=True)
+        send(f, "run_until", t=SECOND // 100)
+        seen = []
+        stop = read(f, seen=seen)
+        assert stop["msg"] == "stop", stop
+        # The gate stops the machine on the instruction that reaches it
+        assert SECOND // 100 <= stop["t"] < SECOND // 100 + 1000, stop
+        assert stop["gate"] == 1 and stop["sleep"] == "awake" and stop["wake_at"] == -1, stop
+        assert seen and seen[0]["line"].startswith("ESP-ROM:esp32c3"), seen[:3]
+        assert all(s["t"] <= stop["t"] for s in seen), "a serial line after the stop"
+        assert [s["t"] for s in seen] == sorted(s["t"] for s in seen)
+        send(f, "query", id=9, what="fired")
+        assert read(f) == {"msg": "reply", "id": 9, "value": 1}
+        send(f, "run_until", t=1)
+        assert read(f)["msg"] == "error"  # a gate in the past
+        send(f, "run_until", t=stop["t"] + SECOND // 100)
+        assert read(f)["msg"] == "stop"
+        send(f, "quit")
+        assert proc.wait(30) == 0
+        sock.close()
+        print("OK: hello, queries, errors, pins, ADC, serial lines, time gate, quit",
+              flush=True)
+
+        # The orchestrator goes away: QEMU ends with it
+        proc, sock, f = start(qemu)
+        read(f)
+        f.close()  # the socket closes with its last file
+        sock.close()
+        assert proc.wait(30) == 0
+        print("OK: closing the bridge ends QEMU", flush=True)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+if __name__ == "__main__":
+    main()

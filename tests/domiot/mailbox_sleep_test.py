@@ -20,6 +20,9 @@ and checks:
                 serial lines, as DOMIOT_SERIAL events stamped with the virtual
                 clock and all before the STOP event; fast idle takes less real
                 time (the Wi-Fi scan no longer waits in real time).
+  bridge        the orchestrated test again, driven over the domiot-bridge object
+                (ADR 0011 of domIOT): stop messages with the sleep state, run_until,
+                pin_in, wake, serial and power messages, all in one stream.
   redirect      two closed runs at once (restrict=on), each with its broker at
                 192.168.4.2:1883 redirected to its own Mosquitto port: each broker
                 gets one connection per wake-up from its run only, the broker on
@@ -49,7 +52,7 @@ MINUTE_NS = 60 * 10**9
 class Machine:
     def __init__(self, qemu, flash, efuse, sleep_mode="jump", pause_on_sleep=False,
                  icount_sleep=True, network=True, seed=None, echo=True, paused=False,
-                 nic_extra=""):
+                 nic_extra="", bridge_port=None):
         self.dir = tempfile.mkdtemp(prefix="domiot-")
         self.qmp_path = os.path.join(self.dir, "qmp.sock")
         cmd = [
@@ -74,6 +77,9 @@ class Machine:
             cmd += ["-seed", str(seed)]
         if paused:
             cmd += ["-S"]
+        if bridge_port is not None:
+            cmd += ["-chardev", f"socket,id=domiot,host=127.0.0.1,port={bridge_port},nodelay=on",
+                    "-object", "domiot-bridge,id=bridge,chardev=domiot"]
         # For example "-L dir" when the ROM files are not next to the binary
         cmd += shlex.split(os.environ.get("DOMIOT_QEMU_ARGS", ""))
         self.echo = echo
@@ -397,6 +403,120 @@ def test_fast_idle(qemu, flash, efuse):
           f"x{slow_real / fast_real:.1f} faster to the first sleep", flush=True)
 
 
+class Bridge:
+    """domIOT's side of the bridge: it listens, QEMU connects and says hello."""
+
+    def __init__(self):
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(1)
+        self.port = self.server.getsockname()[1]
+        self.messages = queue.Queue()
+        self.last_id = 0
+
+    def accept(self):
+        self.server.settimeout(30)
+        self.sock, _ = self.server.accept()
+        self.server.close()
+        self.file = self.sock.makefile("rw", encoding="utf-8", newline="\n")
+        hello = json.loads(self.file.readline())
+        assert hello["msg"] == "hello" and hello["version"] == 1, hello
+        threading.Thread(target=self._read, daemon=True).start()
+        self.send("hello", version=1)
+        return hello
+
+    def _read(self):
+        try:
+            for line in self.file:
+                self.messages.put(json.loads(line))
+        except (OSError, ValueError):
+            pass
+        self.messages.put({"msg": "closed"})
+
+    def send(self, kind, **fields):
+        self.file.write(json.dumps({"msg": kind, **fields}) + "\n")
+        self.file.flush()
+
+    def until(self, kind, timeout=120, seen=None):
+        """The next message of this kind; the others go to seen."""
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                msg = self.messages.get(timeout=max(0.1, end - time.monotonic()))
+            except queue.Empty:
+                raise AssertionError(f"timeout waiting for bridge message {kind}") from None
+            if msg["msg"] == kind:
+                return msg
+            if msg["msg"] in ("error", "closed"):
+                raise AssertionError(f"bridge: {msg} while waiting for {kind}")
+            if seen is not None:
+                seen.append(msg)
+
+    def query(self, what):
+        self.last_id += 1
+        self.send("query", id=self.last_id, what=what)
+        reply = self.until("reply", 30)
+        assert reply["id"] == self.last_id and "error" not in reply, reply
+        return reply["value"]
+
+
+def test_bridge(qemu, flash, efuse):
+    b = Bridge()
+    m = Machine(qemu, flash, efuse, "jump", pause_on_sleep=True, paused=True,
+                bridge_port=b.port)
+    try:
+        hello = b.accept()
+        assert {"run_until", "sleep", "pins", "serial", "power", "adc"} <= set(hello["features"])
+        b.send("setup", fast_idle=True)
+        b.send("pin_in", gpio=PIN_FLAP, level=0)
+        b.send("adc_in", channel=0, raw=2048)
+        b.send("run_until")  # no gate: run to the first sleep
+        seen = []
+        stop = b.until("stop", seen=seen)
+        lines = [x["line"] for x in seen if x["msg"] == "serial"]
+        assert "[domiot] mqtt=ok" in lines, lines[-10:]
+        assert lines[-1] == "[domiot] deep sleep", lines[-5:]
+        stamps = [x["t"] for x in seen if x["msg"] == "serial"]
+        assert stamps == sorted(stamps) and stamps[-1] <= stop["t"], "serial out of order"
+        power = [x for x in seen if x["msg"] == "power"]
+        assert power and power[-1]["cpu"] == "sleep" and power[-1]["radio"] == "off", power
+        assert any(x["radio"] == "on" for x in power), power  # the firmware used Wi-Fi
+        assert stop["sleep"] == "deep-sleep" and stop["gate"] == 0, stop
+        assert stop["gpio_high"] == (1 << PIN_FLAP) | (1 << PIN_DOOR), stop
+        assert abs(stop["wake_at"] - stop["t"] - SIX_HOURS_NS) < MINUTE_NS, stop
+        assert b.query("clock") == stop["t"]
+        # QMP still answers beside the bridge, for debugging
+        assert m.rtc("sleep-state") == "deep-sleep"
+
+        # 30 minutes, not more; then mail drops in at that exact time
+        gate = stop["t"] + 30 * MINUTE_NS
+        b.send("run_until", t=gate)
+        stop = b.until("stop")
+        assert stop["t"] == gate and stop["gate"] == 1 and stop["sleep"] == "deep-sleep", stop
+        b.send("pin_in", gpio=PIN_FLAP, level=1)
+        wake = b.until("wake")
+        assert wake == {"msg": "wake", "t": gate, "cause": "gpio", "pins": 1 << PIN_FLAP,
+                        "deep": True}, wake
+        b.send("run_until")
+        seen = []
+        stop = b.until("stop", seen=seen)
+        lines = [x["line"] for x in seen if x["msg"] == "serial"]
+        assert "[domiot] event=courrier" in lines, lines
+        assert stop["gpio_high"] == 1 << PIN_DOOR, stop  # the open flap is not armed
+
+        # The flap closes; the timer wakes the chip 10 minutes later
+        b.send("pin_in", gpio=PIN_FLAP, level=0)
+        b.send("run_until")
+        wake = b.until("wake")
+        assert wake["cause"] == "timer" and wake["t"] == stop["wake_at"], (wake, stop)
+        b.send("quit")
+        assert m.proc.wait(30) == 0
+        print("OK: the bridge drives sleeps, gates, pins and wake-ups; serial and "
+              "power messages arrive before each stop", flush=True)
+    finally:
+        m.close()
+
+
 TESTS = {
     "jump": test_jump,
     "orchestrated": test_orchestrated,
@@ -404,6 +524,7 @@ TESTS = {
     "lost-event": test_lost_event,
     "determinism": test_determinism,
     "fast-idle": test_fast_idle,
+    "bridge": test_bridge,
 }
 
 

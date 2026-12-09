@@ -92,6 +92,11 @@ jobs:
           python3 tests/domiot/rtc_registers_test.py build/qemu-system-riscv32
         env:
           DOMIOT_QEMU_ARGS: -L pc-bios
+      - name: Bridge test (domiot-bridge protocol, no firmware)
+        run: |
+          python3 tests/domiot/bridge_test.py build/qemu-system-riscv32
+        env:
+          DOMIOT_QEMU_ARGS: -L pc-bios
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: emulator
