@@ -1,11 +1,11 @@
-From dec4357e9f33a7a7a3f1891d81a9b756bee24cfb Mon Sep 17 00:00:00 2001
+From 845af9a8ee209e212094059c207b4c41306434bb Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 8 Dec 2026 23:06:18 +0000
 Subject: [PATCH] domIOT: redirect a guest address and port to a host address
  and port
 
 ---
- meson.build      |  6 ++++
+ meson.build      | 10 ++++++
  src/libslirp.h   | 24 ++++++++++++-
  src/libslirp.map |  5 +++
  src/slirp.c      | 92 ++++++++++++++++++++++++++++++++++++++++++++++++
@@ -13,10 +13,10 @@ Subject: [PATCH] domIOT: redirect a guest address and port to a host address
  src/socket.c     | 25 +++++++++++++
  src/tcp_input.c  |  3 +-
  src/udp.c        |  3 +-
- 8 files changed, 178 insertions(+), 3 deletions(-)
+ 8 files changed, 182 insertions(+), 3 deletions(-)
 
 diff --git a/meson.build b/meson.build
-index 7e7d818..6f5b8dc 100644
+index 7e7d818..9d7f727 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -67,6 +67,12 @@ add_project_arguments(cc.get_supported_arguments('-Wmissing-prototypes', '-Wstri
@@ -32,6 +32,24 @@ index 7e7d818..6f5b8dc 100644
  if host_system == 'windows'
    platform_deps += [
      cc.find_library('ws2_32'),
+@@ -151,6 +157,9 @@ lib = library('slirp', sources,
+   install : install_devel or get_option('default_library') == 'shared',
+ )
+ 
++# domIOT: no test programs when QEMU builds libslirp (static Windows builds
++# cannot link them against glib's static gettext)
++if not meson.is_subproject()
+ pingtest = executable('pingtest', 'test/pingtest.c',
+   link_with: [ lib ],
+   include_directories: [ 'src' ],
+@@ -166,6 +175,7 @@ ncsitest = executable('ncsitest', 'test/ncsitest.c',
+ )
+ 
+ test('ncsi', ncsitest)
++endif
+ 
+ if install_devel
+   install_headers(['src/libslirp.h'], subdir : 'slirp')
 diff --git a/src/libslirp.h b/src/libslirp.h
 index 9acdcee..53236f3 100644
 --- a/src/libslirp.h
