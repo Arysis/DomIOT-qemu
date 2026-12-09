@@ -1060,14 +1060,16 @@ static int slirp_guestfwd(SlirpState *s, const char *config_str, Error **errp)
     char buf[128];
     char *end;
     int port;
+    bool is_udp;
 
     p = config_str;
     if (get_str_sep(buf, sizeof(buf), &p, ':') < 0) {
         goto fail_syntax;
     }
-    if (strcmp(buf, "tcp") && buf[0] != '\0') {
+    if (strcmp(buf, "tcp") && strcmp(buf, "udp") && buf[0] != '\0') {
         goto fail_syntax;
     }
+    is_udp = !strcmp(buf, "udp");
     if (get_str_sep(buf, sizeof(buf), &p, ':') < 0) {
         goto fail_syntax;
     }
@@ -1080,6 +1082,38 @@ static int slirp_guestfwd(SlirpState *s, const char *config_str, Error **errp)
     port = strtol(buf, &end, 10);
     if (*end != '\0' || port < 1 || port > 65535) {
         goto fail_syntax;
+    }
+
+    if (g_str_has_prefix(p, "redirect:")) {
+        /*
+         * domIOT: [tcp|udp]:addr:port-redirect:haddr:hport sends what the
+         * guest sends to addr:port to haddr:hport, one host socket per guest
+         * connection; it also works with restrict=on.
+         */
+        struct in_addr host = { .s_addr = 0 };
+        int host_port;
+
+        p += strlen("redirect:");
+        if (get_str_sep(buf, sizeof(buf), &p, ':') < 0 ||
+            !inet_aton(buf, &host)) {
+            goto fail_syntax;
+        }
+        host_port = strtol(p, &end, 10);
+        if (*p == '\0' || *end != '\0' || host_port < 1 || host_port > 65535) {
+            goto fail_syntax;
+        }
+        if (slirp_add_redirect(s->slirp, is_udp, server, port, host,
+                               host_port) < 0) {
+            error_setg(errp, "Conflicting guest redirect rule '%s'",
+                       config_str);
+            return -1;
+        }
+        return 0;
+    }
+    if (is_udp) {
+        error_setg(errp, "UDP guest forwarding needs 'redirect:' in rule '%s'",
+                   config_str);
+        return -1;
     }
 
     snprintf(buf, sizeof(buf), "guestfwd.tcp.%d", port);

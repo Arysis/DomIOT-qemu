@@ -81,6 +81,12 @@ jobs:
             --disable-werror --disable-docs --disable-gtk --disable-sdl --cc="ccache gcc"
           ninja qemu-system-riscv32
           mkdir ../emulator && cp qemu-system-riscv32 ../pc-bios/esp32c3-rom.bin ../emulator/
+      - name: Redirect test (bundled libslirp, no firmware)
+        run: |
+          cc -Wall -Werror -o slirp_redirect_test tests/domiot/slirp_redirect_test.c \
+            -Isubprojects/slirp/src -Ibuild/subprojects/slirp \
+            build/subprojects/slirp/libslirp.a $(pkg-config --cflags --libs glib-2.0)
+          ./slirp_redirect_test
       - name: Register tests (qtest, no firmware)
         run: |
           python3 tests/domiot/rtc_registers_test.py build/qemu-system-riscv32
@@ -106,7 +112,8 @@ jobs:
       - name: Prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y libslirp0 libpixman-1-0 libgcrypt20 mosquitto
+          # libslirp is built in (patched, subprojects/slirp.wrap)
+          sudo apt-get install -y libpixman-1-0 libgcrypt20 mosquitto mosquitto-clients
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: emulator

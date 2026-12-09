@@ -3157,6 +3157,20 @@ SRST
             # and connect the TCP stream to its stdin/stdout
             |qemu_system| -nic  'user,id=n1,guestfwd=tcp:10.0.2.100:1234-cmd:netcat 10.10.1.1 4321'
 
+    ``guestfwd=[tcp|udp]:server:port-redirect:haddr:hport`` (domIOT)
+        Send what the guest sends to server:port (TCP connections or UDP
+        datagrams) to haddr:hport on the host, with one host socket per
+        guest connection, like any outgoing connection; replies come back
+        from server:port. An empty server is the host's address on the
+        virtual network. Unlike the other forwards, it also works with
+        ``restrict=on``, where it is the only way out of the guest:
+
+        .. parsed-literal::
+
+            # a closed network: the guest's broker (10.0.2.2:1883) and NTP
+            # server (10.0.2.2:123) are ports 41883 and 40123 of the host
+            |qemu_system| -nic 'user,restrict=on,guestfwd=tcp::1883-redirect:127.0.0.1:41883,guestfwd=udp::123-redirect:127.0.0.1:40123'
+
 ``-netdev tap,id=id[,fd=h][,ifname=name][,script=file][,downscript=dfile][,br=bridge][,helper=helper]``
     Configure a host TAP network backend with ID id.
 

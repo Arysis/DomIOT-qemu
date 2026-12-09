@@ -1217,19 +1217,21 @@ endif
 
 slirp = not_found
 if not get_option('slirp').auto() or have_system
-  slirp_dep = dependency('slirp', required: get_option('slirp'),
-                     method: 'pkg-config',
-                     static: true)
-
-  # https://gitlab.freedesktop.org/slirp/libslirp/-/merge_requests/134
+  # domIOT: always the bundled libslirp (subprojects/slirp.wrap), which
+  # carries our guest redirect patch; a system libslirp lacks it.
   slirp_cflags = []
-  if host_os == 'windows' and get_option('prefer_static')
-    slirp_cflags += ['-DLIBSLIRP_STATIC'] 
+  if host_os == 'windows'
+    slirp_cflags += ['-DLIBSLIRP_STATIC']
   endif
-
-  slirp = declare_dependency(dependencies: [slirp_dep],
-                          compile_args: slirp_cflags,
-                          version: slirp_dep.version())
+  if not get_option('slirp').disabled()
+    slirp_proj = subproject('slirp', default_options: ['default_library=static'],
+                            required: get_option('slirp'))
+    if slirp_proj.found()
+      slirp = declare_dependency(dependencies: [slirp_proj.get_variable('libslirp_dep')],
+                                 compile_args: slirp_cflags,
+                                 version: slirp_proj.get_variable('version', '4.7.0'))
+    endif
+  endif
 
   # slirp < 4.7 is incompatible with CFI support in QEMU.  This is because
   # it passes function pointers within libslirp as callbacks for timers.
