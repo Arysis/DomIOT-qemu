@@ -19,6 +19,7 @@
 #include "sysemu/runstate.h"
 #include "qapi/qapi-events-domiot.h"
 #include "hw/misc/domiot_serial.h"
+#include "hw/misc/domiot_bridge.h"
 
 #define DOMIOT_SERIAL_UARTS 8
 #define DOMIOT_SERIAL_MAX_LINE 4096
@@ -39,20 +40,30 @@ static void domiot_serial_emit(int uart, bool eol)
     if (eol && l->text->len && l->text->str[l->text->len - 1] == '\r') {
         g_string_truncate(l->text, l->text->len - 1);
     }
-    qapi_event_send_domiot_serial(uart, l->start_ns, l->text->str, eol);
+    /* With a domiot-bridge connected, the lines go to it (ADR 0011 of domIOT) */
+    if (!domiot_bridge_serial(uart, l->start_ns, l->text->str, eol)) {
+        qapi_event_send_domiot_serial(uart, l->start_ns, l->text->str, eol);
+    }
     g_string_truncate(l->text, 0);
 }
 
-/* The machine stops: what it wrote so far must come before the STOP event */
-static void domiot_serial_vm_state(void *opaque, bool running, RunState state)
+void domiot_serial_flush(void)
 {
-    if (running || !events_on) {
+    if (!events_on) {
         return;
     }
     for (int i = 0; i < DOMIOT_SERIAL_UARTS; i++) {
         if (lines[i].text && lines[i].text->len) {
             domiot_serial_emit(i, false);
         }
+    }
+}
+
+/* The machine stops: what it wrote so far must come before the STOP event */
+static void domiot_serial_vm_state(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        domiot_serial_flush();
     }
 }
 

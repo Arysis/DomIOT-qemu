@@ -11,6 +11,7 @@
 #include "exec/address-spaces.h"
 #include "esp32_wlan_packet.h"
 #include "hw/qdev-properties.h"
+#include "hw/misc/domiot_bridge.h"
 
 #define DEBUG 0
 
@@ -109,6 +110,8 @@ static void esp32C3_wifi_write(void *opaque, hwaddr addr, uint64_t value,
 #if DEBUG    
     printf("esp32C3_wifi_write %25s(0x%04lx)= 0x%08lx\n",get_reg_name(addr),(unsigned long) addr, (unsigned long) value);
 #endif
+    /* domIOT: the firmware uses the radio (power states of the bridge) */
+    domiot_bridge_radio(true);
     switch (addr) {
         case A_C3_WIFI_DMA_INLINK:
             s->dma_inlink_address = value;

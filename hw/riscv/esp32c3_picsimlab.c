@@ -33,6 +33,11 @@
 #include "hw/misc/esp32c3_rtc_cntl.h"
 #include "qemu/main-loop.h"
 #include "hw/misc/domiot_timegate.h"
+#include "hw/misc/domiot_bridge.h"
+
+/* domIOT bridge: the C3's GPIO0..21 and the ADC1 channels 0..4 */
+#define ESP32C3_GPIO_COUNT 22
+#define ESP32C3_ADC_CHANNELS 5
 #include "hw/misc/esp32c3_cache.h"
 #include "hw/char/esp32c3_uart.h"
 #include "hw/gpio/esp32c3_gpio.h"
@@ -359,6 +364,20 @@ static void
 pout_irq_handler(void *opaque, int n, int level)
 {
     picsimlab_write_pin(n, level);
+}
+
+/* domIOT: without PICSimLab, the output pins go to the bridge, by GPIO number */
+static void
+domiot_pout_irq_handler(void *opaque, int n, int level)
+{
+    domiot_bridge_pin(n, level);
+}
+
+static void domiot_set_adc(int channel, int raw)
+{
+    Esp32c3SarAdcState *s = ESP32C3_SARADC(&(global_s->saradc));
+
+    s->ADC_values[channel] = raw;
 }
 
 static void
@@ -1210,7 +1229,16 @@ static void esp32c3_machine_init(MachineState *machine)
                 pin_irq[pin] = qdev_get_gpio_in_named(DEVICE(&ms->gpio), ESP32_GPIOS_IN, pinmap[pin]);
             }
         }
+    } else {
+        qemu_irq *domiot_pout = qemu_allocate_irqs(domiot_pout_irq_handler, NULL,
+                                                   ESP32C3_GPIO_COUNT);
+
+        for (int gpio = 0; gpio < ESP32C3_GPIO_COUNT; gpio++) {
+            qdev_connect_gpio_out_named(DEVICE(&ms->gpio), ESP32_GPIOS, gpio,
+                                        domiot_pout[gpio]);
+        }
     }
+    domiot_bridge_set_adc_handler(domiot_set_adc, ESP32C3_ADC_CHANNELS);
 }
 
 /* Initialize machine type */
