@@ -11,6 +11,7 @@ which is enough to check the protocol itself:
   - run_until arms the time gate and resumes: the stop message comes at the
     exact time, after every serial line written before it;
   - pin_in and adc_in are checked (GPIO number, ADC channel and 0..4095);
+  - i2c_dev checks its tables (address, hex, size, stride) and can remove;
   - quit ends QEMU, and so does closing the socket.
 
 Usage: bridge_test.py QEMU
@@ -86,7 +87,7 @@ def main():
         hello = read(f)
         assert hello["msg"] == "hello" and hello["bridge"] == "domiot", hello
         assert hello["version"] == 1 and hello["machine"] == "esp32c3-picsimlab", hello
-        assert {"run_until", "sleep", "pins", "serial", "power", "adc"} <= set(hello["features"])
+        assert {"run_until", "sleep", "pins", "serial", "power", "adc", "i2c"} <= set(hello["features"])
         send(f, "hello", version=1)
 
         send(f, "query", id=1, what="clock")
@@ -114,6 +115,29 @@ def main():
         send(f, "adc_in", id=8, channel=0, raw=4096)
         assert read(f)["error"] == "an ADC reading is 0 to 4095, not 4096"
 
+        send(f, "i2c_dev", id=10, addr=0x76, regs="60" * 256)
+        assert read(f) == {"msg": "reply", "id": 10, "value": None}
+        send(f, "i2c_dev", id=11, addr=0x38, replies={"AC3300": "1c8000000000ff"},
+             default="1c", report=True)
+        assert read(f) == {"msg": "reply", "id": 11, "value": None}
+        send(f, "i2c_dev", id=12, addr=0x40, regs="0000", stride=2)
+        assert read(f) == {"msg": "reply", "id": 12, "value": None}
+        send(f, "i2c_dev", id=13, addr=128, regs="00")
+        assert "addr 0 to 127" in read(f)["error"]
+        send(f, "i2c_dev", id=14, addr=0x77, regs="00" * 257)
+        assert "at most 256 bytes" in read(f)["error"]
+        send(f, "i2c_dev", id=15, addr=0x77, regs="0g")
+        assert read(f)["error"] == '"0g" is not hex'
+        send(f, "i2c_dev", id=16, addr=0x77, regs="00", stride=5)
+        assert read(f)["error"] == "i2c_dev: stride 1 to 4"
+        send(f, "i2c_dev", id=18, addr=0x23, replies={"42.65.21": "1234"},
+             latch=["e0:40:42", "e0:60:65"])
+        assert read(f) == {"msg": "reply", "id": 18, "value": None}
+        send(f, "i2c_dev", id=19, addr=0x23, latch=["e0:40"])
+        assert "latch is at most 4" in read(f)["error"]
+        send(f, "i2c_dev", id=17, addr=0x40, remove=True)
+        assert read(f) == {"msg": "reply", "id": 17, "value": None}
+
         send(f, "setup", fast_idle=True)
         send(f, "run_until", t=SECOND // 100)
         seen = []
@@ -134,7 +158,7 @@ def main():
         send(f, "quit")
         assert proc.wait(30) == 0
         sock.close()
-        print("OK: hello, queries, errors, pins, ADC, serial lines, time gate, quit",
+        print("OK: hello, queries, errors, pins, ADC, I2C tables, serial lines, time gate, quit",
               flush=True)
 
         # The orchestrator goes away: QEMU ends with it

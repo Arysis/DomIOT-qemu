@@ -30,4 +30,10 @@ void domiot_bridge_radio(bool on);
 /* The machine's way to set an ADC channel (raw counts), for "adc_in" */
 void domiot_bridge_set_adc_handler(void (*set)(int channel, int raw), int channels);
 
+/*
+ * The machine's I2C slave hands every bus event here (PICSimLab's callback
+ * shape); the bridge answers from the devices domIOT described ("i2c_dev")
+ */
+int domiot_bridge_i2c_event(uint8_t bus, uint8_t addr, uint16_t event);
+
 #endif
