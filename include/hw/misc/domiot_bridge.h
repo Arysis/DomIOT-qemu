@@ -23,6 +23,9 @@ void domiot_bridge_wake(const char *cause, uint32_t pins, bool deep, int64_t t_n
 /* An output pin the firmware drives; sent when its level changes */
 void domiot_bridge_pin(int gpio, int level);
 
+/* An LEDC channel's duty (%) and frequency (Hz), and the pins it drives */
+void domiot_bridge_pwm(int channel, uint64_t gpios, double duty, double freq);
+
 /* Power states: the CPU runs or sleeps, the radio is on or off */
 void domiot_bridge_cpu(bool running);
 void domiot_bridge_radio(bool on);

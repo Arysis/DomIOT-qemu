@@ -386,10 +386,32 @@ pdir_irq_handler(void *opaque, int n, int dir)
     picsimlab_dir_pin(n, dir);
 }
 
+#define ESP32C3_GPIO_COUNT_DOMIOT 22      /* GPIO0 to GPIO21 */
+#define ESP32C3_LEDC_LS_SIG_OUT0_IDX 45  /* gpio_sig_map.h */
+
+/* An LEDC channel changed: its duty, its timer's frequency, the pins it drives */
+static void domiot_ledc_changed(int channel)
+{
+    Esp32C3LEDCState *ledc = &global_s->ledc;
+    int timer = ledc->channel_conf0_reg[channel] & 3;
+    uint64_t gpios = 0;
+
+    for (int i = 0; i < ESP32C3_GPIO_COUNT_DOMIOT; i++) {
+        if ((global_s->gpio.parent.gpio_out_sel[i] & 0xff) ==
+            ESP32C3_LEDC_LS_SIG_OUT0_IDX + channel) {
+            gpios |= 1ULL << i;
+        }
+    }
+    domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
+}
+
 static void
 psync_irq_handler(void *opaque, int n, int dir)
 {
     picsimlab_dir_pin(-1, dir);
+    if ((dir & 0xf000) == 0x5000 && global_s) {
+        domiot_ledc_changed((dir >> 8) & 0xf);
+    }
 }
 /*
 static void
