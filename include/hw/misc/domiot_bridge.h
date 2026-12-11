@@ -30,6 +30,9 @@ void domiot_bridge_pwm(int channel, uint64_t gpios, double duty, double freq);
 void domiot_bridge_rmt(int channel, uint64_t gpios, double tick_ns,
                        const uint32_t *symbols, size_t count);
 
+/* A transaction a SPI master sent: its bytes, command and address included */
+void domiot_bridge_spi(int bus, const uint8_t *data, size_t len);
+
 /* Power states: the CPU runs or sleeps, the radio is on or off */
 void domiot_bridge_cpu(bool running);
 void domiot_bridge_radio(bool on);
