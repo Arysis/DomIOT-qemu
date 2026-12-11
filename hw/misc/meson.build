@@ -178,7 +178,8 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
   'esp32_phya.c',
   'esp32_fe.c',
   'esp32c3_pwrmng.c',
-  'esp32c3_ledc.c'
+  'esp32c3_ledc.c',
+  'esp32c3_rmt.c'
 ))
 
 system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
