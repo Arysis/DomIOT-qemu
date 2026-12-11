@@ -62,6 +62,7 @@
 #include "hw/misc/esp32c3_saradc.h"
 #include "hw/misc/esp32c3_ledc.h"
 #include "hw/misc/esp32c3_rmt.h"
+#include "hw/ssi/esp32c3_gpspi.h"
 #include "hw/irq.h"
 #include "hw/misc/unimp.h"
 #include "hw/i2c/esp32_i2c.h"
@@ -122,6 +123,7 @@ struct Esp32C3MachineState
     Esp32c3SarAdcState saradc;
     Esp32C3LEDCState ledc;
     Esp32C3RmtState rmt;
+    Esp32C3GpspiState spi2;
     Esp32I2CState i2c;
 
     Esp32WifiState wifi;
@@ -906,6 +908,7 @@ static void esp32c3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "saradc", &ms->saradc, TYPE_ESP32C3_SARADC);
     object_initialize_child(OBJECT(machine), "ledc", &ms->ledc, TYPE_ESP32C3_LEDC);
     object_initialize_child(OBJECT(machine), "rmt", &ms->rmt, TYPE_ESP32C3_RMT);
+    object_initialize_child(OBJECT(machine), "spi2", &ms->spi2, TYPE_ESP32C3_GPSPI);
     object_initialize_child(OBJECT(machine), "phya", &ms->phya, TYPE_ESP32_PHYA);
     object_initialize_child(OBJECT(machine), "ana", &ms->ana, TYPE_ESP32C3_ANA);
     object_initialize_child(OBJECT(machine), "fe", &ms->fe, TYPE_ESP32_FE);
@@ -1179,6 +1182,16 @@ static void esp32c3_machine_init(MachineState *machine)
         memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE, mr, 0);
         sysbus_connect_irq(SYS_BUS_DEVICE(&ms->rmt), 0,
                            qdev_get_gpio_in(intmatrix_dev, ETS_RMT_INTR_SOURCE));
+    }
+
+    /* GPSPI2 realization (domIOT: master transmissions, for the bridge) */
+    {
+        ms->spi2.gdma = ESP_GDMA(&ms->gdma);
+        sysbus_realize(SYS_BUS_DEVICE(&ms->spi2), &error_fatal);
+        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->spi2), 0);
+        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE, mr, 0);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->spi2), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_SPI2_INTR_SOURCE));
     }
 
     /* LEDC realization */

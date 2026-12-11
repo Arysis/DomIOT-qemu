@@ -42,6 +42,8 @@
  *   adc_in     {"channel","raw"}            an ADC channel's raw reading
  *   i2c_dev    {"bus","addr",...}           an I2C device the firmware can talk
  *                                           to (see "I2C devices" below)
+ *   (the machine to domIOT also sends "spi" {"t","bus","data"}: each SPI
+ *   master transaction's bytes)
  *   wire_dev   {"gpio","type",...}          a DS18B20 or DHT on a GPIO, played
  *                                           from the virtual clock (domiot_wire.c)
  *   query      {"id","what"}                clock | net_time | fired
@@ -247,6 +249,21 @@ void domiot_bridge_rmt(int channel, uint64_t gpios, double tick_ns,
     qdict_put_int(msg, "gpios", gpios);
     qdict_put(msg, "tick_ns", qnum_from_double(tick_ns));
     qdict_put_str(msg, "symbols", hex);
+    domiot_bridge_send(the_bridge, msg);
+}
+
+void domiot_bridge_spi(int bus, const uint8_t *data, size_t len)
+{
+    QDict *msg;
+    g_autofree char *hex = NULL;
+
+    if (!domiot_bridge_active()) {
+        return;
+    }
+    hex = domiot_hex(data, len);
+    msg = domiot_bridge_event("spi", domiot_bridge_now());
+    qdict_put_int(msg, "bus", bus);
+    qdict_put_str(msg, "data", hex);
     domiot_bridge_send(the_bridge, msg);
 }
 
@@ -797,7 +814,7 @@ static void domiot_bridge_read(void *opaque, const uint8_t *buf, int size)
 static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
-        "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire",
+        "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();
