@@ -15,6 +15,14 @@
  *                                           unfinished when the machine stopped)
  *   wake    {"t","cause","pins","deep"}     the RTC woke the chip
  *   pin     {"t","gpio","level"}            an output pin changed
+ *   pwm     {"t","channel","gpios","duty","freq"}
+ *                                           an LEDC channel's duty (%) or
+ *                                           frequency (Hz) changed; gpios is
+ *                                           the mask of the pins it drives
+ *   rmt     {"t","channel","gpios","tick_ns","symbols"}
+ *                                           a transmission of the RMT ended:
+ *                                           its symbols as in the RMT RAM (hex,
+ *                                           4 bytes each, little-endian)
  *   power   {"t","cpu","radio"}             run|sleep, on|off
  *   i2c     {"t","bus","addr","data"}      the firmware wrote "data" (hex) to an
  *                                           I2C device that asked for reports
@@ -104,6 +112,7 @@ struct DomiotBridge {
 };
 
 static DomiotBridge *the_bridge;
+static char *domiot_hex(const uint8_t *data, size_t len);
 static void (*adc_handler)(int channel, int raw);
 static int adc_channels;
 
@@ -192,6 +201,50 @@ void domiot_bridge_pin(int gpio, int level)
     qdict_put_int(msg, "gpio", gpio);
     qdict_put_int(msg, "level", level);
     domiot_bridge_send(b, msg);
+}
+
+void domiot_bridge_pwm(int channel, uint64_t gpios, double duty, double freq)
+{
+    static double last_duty[16] = {-1, -1, -1, -1, -1, -1, -1, -1,
+                                   -1, -1, -1, -1, -1, -1, -1, -1};
+    static double last_freq[16];
+    static uint64_t last_gpios[16];
+    QDict *msg;
+
+    if (!domiot_bridge_active() || channel < 0 || channel >= 16) {
+        return;
+    }
+    if (last_duty[channel] == duty && last_freq[channel] == freq &&
+        last_gpios[channel] == gpios) {
+        return;
+    }
+    last_duty[channel] = duty;
+    last_freq[channel] = freq;
+    last_gpios[channel] = gpios;
+    msg = domiot_bridge_event("pwm", domiot_bridge_now());
+    qdict_put_int(msg, "channel", channel);
+    qdict_put_int(msg, "gpios", gpios);
+    qdict_put(msg, "duty", qnum_from_double(duty));
+    qdict_put(msg, "freq", qnum_from_double(freq));
+    domiot_bridge_send(the_bridge, msg);
+}
+
+void domiot_bridge_rmt(int channel, uint64_t gpios, double tick_ns,
+                       const uint32_t *symbols, size_t count)
+{
+    QDict *msg;
+    g_autofree char *hex = NULL;
+
+    if (!domiot_bridge_active()) {
+        return;
+    }
+    hex = domiot_hex((const uint8_t *)symbols, count * 4);
+    msg = domiot_bridge_event("rmt", domiot_bridge_now());
+    qdict_put_int(msg, "channel", channel);
+    qdict_put_int(msg, "gpios", gpios);
+    qdict_put(msg, "tick_ns", qnum_from_double(tick_ns));
+    qdict_put_str(msg, "symbols", hex);
+    domiot_bridge_send(the_bridge, msg);
 }
 
 static void domiot_bridge_power(DomiotBridge *b)
@@ -739,7 +792,7 @@ static void domiot_bridge_read(void *opaque, const uint8_t *buf, int size)
 static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
-        "run_until", "sleep", "pins", "serial", "power", "adc", "i2c",
+        "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();

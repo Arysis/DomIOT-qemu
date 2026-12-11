@@ -87,7 +87,7 @@ def main():
         hello = read(f)
         assert hello["msg"] == "hello" and hello["bridge"] == "domiot", hello
         assert hello["version"] == 1 and hello["machine"] == "esp32c3-picsimlab", hello
-        assert {"run_until", "sleep", "pins", "serial", "power", "adc", "i2c"} <= set(hello["features"])
+        assert {"run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt"} <= set(hello["features"])
         send(f, "hello", version=1)
 
         send(f, "query", id=1, what="clock")

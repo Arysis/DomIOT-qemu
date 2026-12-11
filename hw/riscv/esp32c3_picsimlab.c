@@ -61,6 +61,7 @@
 #include "hw/misc/esp32c3_iomux.h"
 #include "hw/misc/esp32c3_saradc.h"
 #include "hw/misc/esp32c3_ledc.h"
+#include "hw/misc/esp32c3_rmt.h"
 #include "hw/irq.h"
 #include "hw/misc/unimp.h"
 #include "hw/i2c/esp32_i2c.h"
@@ -120,6 +121,7 @@ struct Esp32C3MachineState
     Esp32C3IomuxState iomux;
     Esp32c3SarAdcState saradc;
     Esp32C3LEDCState ledc;
+    Esp32C3RmtState rmt;
     Esp32I2CState i2c;
 
     Esp32WifiState wifi;
@@ -386,10 +388,48 @@ pdir_irq_handler(void *opaque, int n, int dir)
     picsimlab_dir_pin(n, dir);
 }
 
+#define ESP32C3_GPIO_COUNT_DOMIOT 22      /* GPIO0 to GPIO21 */
+#define ESP32C3_LEDC_LS_SIG_OUT0_IDX 45  /* gpio_sig_map.h */
+
+/* An LEDC channel changed: its duty, its timer's frequency, the pins it drives */
+static void domiot_ledc_changed(int channel)
+{
+    Esp32C3LEDCState *ledc = &global_s->ledc;
+    int timer = ledc->channel_conf0_reg[channel] & 3;
+    uint64_t gpios = 0;
+
+    for (int i = 0; i < ESP32C3_GPIO_COUNT_DOMIOT; i++) {
+        if ((global_s->gpio.parent.gpio_out_sel[i] & 0xff) ==
+            ESP32C3_LEDC_LS_SIG_OUT0_IDX + channel) {
+            gpios |= 1ULL << i;
+        }
+    }
+    domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
+}
+
+#define ESP32C3_RMT_SIG_OUT0_IDX 51  /* gpio_sig_map.h */
+
+/* The pins an RMT channel drives */
+static uint64_t domiot_rmt_gpios(int channel)
+{
+    uint64_t gpios = 0;
+
+    for (int i = 0; global_s && i < ESP32C3_GPIO_COUNT_DOMIOT; i++) {
+        if ((global_s->gpio.parent.gpio_out_sel[i] & 0xff) ==
+            ESP32C3_RMT_SIG_OUT0_IDX + channel) {
+            gpios |= 1ULL << i;
+        }
+    }
+    return gpios;
+}
+
 static void
 psync_irq_handler(void *opaque, int n, int dir)
 {
     picsimlab_dir_pin(-1, dir);
+    if ((dir & 0xf000) == 0x5000 && global_s) {
+        domiot_ledc_changed((dir >> 8) & 0xf);
+    }
 }
 /*
 static void
@@ -865,6 +905,7 @@ static void esp32c3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(machine), "iomux", &ms->iomux, TYPE_ESP32C3_IOMUX);
     object_initialize_child(OBJECT(machine), "saradc", &ms->saradc, TYPE_ESP32C3_SARADC);
     object_initialize_child(OBJECT(machine), "ledc", &ms->ledc, TYPE_ESP32C3_LEDC);
+    object_initialize_child(OBJECT(machine), "rmt", &ms->rmt, TYPE_ESP32C3_RMT);
     object_initialize_child(OBJECT(machine), "phya", &ms->phya, TYPE_ESP32_PHYA);
     object_initialize_child(OBJECT(machine), "ana", &ms->ana, TYPE_ESP32C3_ANA);
     object_initialize_child(OBJECT(machine), "fe", &ms->fe, TYPE_ESP32_FE);
@@ -1128,6 +1169,16 @@ static void esp32c3_machine_init(MachineState *machine)
         memory_region_add_subregion_overlap(sys_mem, DR_REG_APB_SARADC_BASE, mr, 0);
         sysbus_connect_irq(SYS_BUS_DEVICE(&ms->saradc), 0,
                            qdev_get_gpio_in(intmatrix_dev, ETS_APB_ADC_INTR_SOURCE));
+    }
+
+    /* RMT realization (domIOT: the transmit channels, for the bridge) */
+    {
+        ms->rmt.gpios = domiot_rmt_gpios;
+        sysbus_realize(SYS_BUS_DEVICE(&ms->rmt), &error_fatal);
+        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rmt), 0);
+        memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE, mr, 0);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->rmt), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_RMT_INTR_SOURCE));
     }
 
     /* LEDC realization */
