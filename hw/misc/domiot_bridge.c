@@ -8,7 +8,7 @@
  * domIOT listens; QEMU connects and says hello first:
  *
  *   {"msg":"hello","bridge":"domiot","version":1,"machine":"esp32c3-picsimlab",
- *    "features":["run_until","sleep","pins","serial","power","adc"]}
+ *    "features":["run_until","sleep","pins","serial","power","adc","i2c"]}
  *
  * The machine to domIOT, every time "t" in ns of the virtual clock:
  *   serial  {"t","uart","line","eol"}       a line the firmware wrote (eol false:
@@ -16,6 +16,8 @@
  *   wake    {"t","cause","pins","deep"}     the RTC woke the chip
  *   pin     {"t","gpio","level"}            an output pin changed
  *   power   {"t","cpu","radio"}             run|sleep, on|off
+ *   i2c     {"t","bus","addr","data"}      the firmware wrote "data" (hex) to an
+ *                                           I2C device that asked for reports
  *   stop    {"t","gate","sleep","wake_at","gpio_high","gpio_low"}
  *           the machine paused: at a time gate ("gate" counts the gates fired
  *           so far) or as the chip fell asleep (pause-on-sleep); every line,
@@ -30,8 +32,24 @@
  *                                           keep it), then resume
  *   pin_in     {"gpio","level"}             drive an input pin
  *   adc_in     {"channel","raw"}            an ADC channel's raw reading
+ *   i2c_dev    {"bus","addr",...}           an I2C device the firmware can talk
+ *                                           to (see "I2C devices" below)
  *   query      {"id","what"}                clock | net_time | fired
  *   quit       {}
+ *
+ * I2C devices. The machine answers the firmware from tables domIOT sends, so
+ * no transaction waits for the socket. An address without a device does not
+ * acknowledge. An "i2c_dev" message adds or replaces the device at bus/addr:
+ *   regs     hex, up to 256 bytes: a register device. The first byte of each
+ *            write is the register pointer, the rest are written from it;
+ *            reads start at pointer * stride and go on (BME280, INA219)
+ *   stride   bytes per register, 1 by default (2 for INA219)
+ *   replies  {"<hex of the last write>": "<hex>"}: a command device; a read
+ *            returns the reply to the last write, else "default", then 0xff
+ *            (AHT20, SHT31, BH1750)
+ *   default  hex
+ *   report   true: send each write as an "i2c" message (SSD1306, settings)
+ *   remove   true: no device at that address any more
  *
  * QMP keeps working beside the bridge, for debugging. The bridge closing ends
  * QEMU, as the orchestrator is gone.
@@ -214,6 +232,259 @@ void domiot_bridge_set_adc_handler(void (*set)(int channel, int raw), int channe
 
 /* --- Reading the machine's state -------------------------------------------- */
 
+/* --- I2C devices ------------------------------------------------------------ */
+
+#define DOMIOT_I2C_DEVS 32
+#define DOMIOT_I2C_MAX_WRITE 4096
+
+typedef struct DomiotI2cDev {
+    bool used;
+    uint8_t bus, addr;
+    bool is_regs;
+    uint8_t stride;
+    uint8_t regs[256];
+    GHashTable *replies;        /* hex of a write -> GBytes */
+    GBytes *dflt;
+    bool report;
+    /* the transaction under way */
+    GByteArray *wr;
+    bool writing;
+    uint8_t ptr;
+    GBytes *rd;
+    size_t rd_pos;
+    char *last;                 /* hex of the last complete write */
+} DomiotI2cDev;
+
+static DomiotI2cDev i2c_devs[DOMIOT_I2C_DEVS];
+
+static DomiotI2cDev *domiot_i2c_find(int bus, int addr)
+{
+    for (int i = 0; i < DOMIOT_I2C_DEVS; i++) {
+        if (i2c_devs[i].used && i2c_devs[i].bus == bus && i2c_devs[i].addr == addr) {
+            return &i2c_devs[i];
+        }
+    }
+    return NULL;
+}
+
+static char *domiot_hex(const uint8_t *data, size_t len)
+{
+    static const char digits[] = "0123456789abcdef";
+    char *out = g_malloc(len * 2 + 1);
+
+    for (size_t i = 0; i < len; i++) {
+        out[2 * i] = digits[data[i] >> 4];
+        out[2 * i + 1] = digits[data[i] & 15];
+    }
+    out[len * 2] = 0;
+    return out;
+}
+
+static GBytes *domiot_unhex(const char *text, size_t max, Error **errp)
+{
+    size_t len = strlen(text);
+    uint8_t *out;
+
+    if (len % 2 || len / 2 > max) {
+        error_setg(errp, "\"%s\": an even number of hex digits, at most %zu bytes",
+                   text, max);
+        return NULL;
+    }
+    out = g_malloc(len / 2 + 1);
+    for (size_t i = 0; i < len / 2; i++) {
+        int hi = g_ascii_xdigit_value(text[2 * i]);
+        int lo = g_ascii_xdigit_value(text[2 * i + 1]);
+
+        if (hi < 0 || lo < 0) {
+            g_free(out);
+            error_setg(errp, "\"%s\" is not hex", text);
+            return NULL;
+        }
+        out[i] = hi << 4 | lo;
+    }
+    return g_bytes_new_take(out, len / 2);
+}
+
+static void domiot_i2c_clear(DomiotI2cDev *d)
+{
+    if (d->replies) {
+        g_hash_table_destroy(d->replies);
+        d->replies = NULL;
+    }
+    g_clear_pointer(&d->dflt, g_bytes_unref);
+}
+
+static void domiot_i2c_dev(QDict *in, Error **errp)
+{
+    int64_t bus = qdict_get_try_int(in, "bus", 0);
+    int64_t addr = qdict_get_try_int(in, "addr", -1);
+    const char *regs = qdict_get_try_str(in, "regs");
+    const char *dflt = qdict_get_try_str(in, "default");
+    QDict *replies = qdict_get_qdict(in, "replies");
+    int64_t stride = qdict_get_try_int(in, "stride", 1);
+    DomiotI2cDev *d;
+    g_autoptr(GHashTable) table = NULL;
+    g_autoptr(GBytes) regs_bytes = NULL;
+    g_autoptr(GBytes) dflt_bytes = NULL;
+
+    if (bus < 0 || bus > 1 || addr < 0 || addr > 127) {
+        error_setg(errp, "i2c_dev: bus 0 or 1 and addr 0 to 127");
+        return;
+    }
+    d = domiot_i2c_find(bus, addr);
+    if (qdict_get_try_bool(in, "remove", false)) {
+        if (d) {
+            domiot_i2c_clear(d);
+            d->used = false;
+        }
+        return;
+    }
+    if (stride < 1 || stride > 4) {
+        error_setg(errp, "i2c_dev: stride 1 to 4");
+        return;
+    }
+    if (regs && !(regs_bytes = domiot_unhex(regs, 256, errp))) {
+        return;
+    }
+    if (dflt && !(dflt_bytes = domiot_unhex(dflt, DOMIOT_I2C_MAX_WRITE, errp))) {
+        return;
+    }
+    if (replies) {
+        const QDictEntry *e;
+
+        table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                      (GDestroyNotify)g_bytes_unref);
+        for (e = qdict_first(replies); e; e = qdict_next(replies, e)) {
+            QString *v = qobject_to(QString, qdict_entry_value(e));
+            GBytes *b;
+
+            if (!v) {
+                error_setg(errp, "i2c_dev: a reply is a hex string");
+                return;
+            }
+            b = domiot_unhex(qstring_get_str(v), DOMIOT_I2C_MAX_WRITE, errp);
+            if (!b) {
+                return;
+            }
+            g_hash_table_insert(table, g_ascii_strdown(qdict_entry_key(e), -1), b);
+        }
+    }
+    if (!d) {
+        for (int i = 0; i < DOMIOT_I2C_DEVS && !d; i++) {
+            if (!i2c_devs[i].used) {
+                d = &i2c_devs[i];
+                memset(d, 0, sizeof(*d));
+            }
+        }
+        if (!d) {
+            error_setg(errp, "i2c_dev: at most %d devices", DOMIOT_I2C_DEVS);
+            return;
+        }
+        d->used = true;
+        d->bus = bus;
+        d->addr = addr;
+        if (!d->wr) {
+            d->wr = g_byte_array_new();
+        }
+    }
+    domiot_i2c_clear(d);
+    d->is_regs = regs_bytes != NULL;
+    d->stride = stride;
+    if (regs_bytes) {
+        gsize n;
+        const uint8_t *p = g_bytes_get_data(regs_bytes, &n);
+
+        memset(d->regs, 0, sizeof(d->regs));
+        memcpy(d->regs, p, n);
+    }
+    d->replies = g_steal_pointer(&table);
+    d->dflt = g_steal_pointer(&dflt_bytes);
+    d->report = qdict_get_try_bool(in, "report", false);
+}
+
+static void domiot_i2c_end_write(DomiotI2cDev *d)
+{
+    if (!d->writing) {
+        return;
+    }
+    d->writing = false;
+    if (!d->wr->len) {
+        return;
+    }
+    g_free(d->last);
+    d->last = domiot_hex(d->wr->data, d->wr->len);
+    if (d->report && domiot_bridge_active()) {
+        QDict *msg = domiot_bridge_event("i2c", domiot_bridge_now());
+
+        qdict_put_int(msg, "bus", d->bus);
+        qdict_put_int(msg, "addr", d->addr);
+        qdict_put_str(msg, "data", d->last);
+        domiot_bridge_send(the_bridge, msg);
+    }
+}
+
+/*
+ * The machine's I2C slave calls this (PICSimLab's callback): the low byte is
+ * QEMU's i2c_event (START_RECV 0, START_SEND 1, START_SEND_ASYNC 2, FINISH 3,
+ * NACK 4), 5 a byte written (in the high byte), 6 a byte read. A non-zero
+ * answer to a start is a NACK.
+ */
+int domiot_bridge_i2c_event(uint8_t bus, uint8_t addr, uint16_t event)
+{
+    DomiotI2cDev *d = domiot_i2c_find(bus, addr);
+    uint8_t data = event >> 8;
+
+    if (!d) {
+        return (event & 0xff) <= 2 ? 1 : 0xff;
+    }
+    switch (event & 0xff) {
+    case 1: case 2:                                     /* start, write */
+        domiot_i2c_end_write(d);
+        g_byte_array_set_size(d->wr, 0);
+        d->writing = true;
+        return 0;
+    case 0: {                                           /* start, read */
+        domiot_i2c_end_write(d);
+        g_clear_pointer(&d->rd, g_bytes_unref);
+        d->rd_pos = 0;
+        if (!d->is_regs) {
+            GBytes *b = d->last && d->replies
+                ? g_hash_table_lookup(d->replies, d->last) : NULL;
+
+            b = b ? b : d->dflt;
+            d->rd = b ? g_bytes_ref(b) : NULL;
+        }
+        return 0;
+    }
+    case 3: case 4:                                     /* stop, nack */
+        domiot_i2c_end_write(d);
+        return 0;
+    case 5:                                             /* a byte written */
+        if (d->wr->len < DOMIOT_I2C_MAX_WRITE) {
+            g_byte_array_append(d->wr, &data, 1);
+        }
+        if (d->is_regs) {
+            if (d->wr->len == 1) {
+                d->ptr = data;
+            } else {
+                d->regs[(d->ptr * d->stride + d->wr->len - 2) & 0xff] = data;
+            }
+        }
+        return 0;
+    case 6:                                             /* a byte read */
+        if (d->is_regs) {
+            return d->regs[(d->ptr * d->stride + d->rd_pos++) & 0xff];
+        } else if (d->rd) {
+            gsize n;
+            const uint8_t *p = g_bytes_get_data(d->rd, &n);
+
+            return d->rd_pos < n ? p[d->rd_pos++] : 0xff;
+        }
+        return 0xff;
+    }
+    return 0;
+}
+
 static Object *domiot_bridge_find(const char *path)
 {
     return object_resolve_path(path, NULL);
@@ -341,6 +612,8 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
         } else {
             adc_handler(channel, raw);
         }
+    } else if (!strcmp(kind, "i2c_dev")) {
+        domiot_i2c_dev(in, &err);
     } else if (!strcmp(kind, "query")) {
         const char *what = qdict_get_try_str(in, "what");
 
@@ -414,7 +687,7 @@ static void domiot_bridge_read(void *opaque, const uint8_t *buf, int size)
 static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
-        "run_until", "sleep", "pins", "serial", "power", "adc",
+        "run_until", "sleep", "pins", "serial", "power", "adc", "i2c",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();

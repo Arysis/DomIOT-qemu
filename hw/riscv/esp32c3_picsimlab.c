@@ -678,6 +678,10 @@ static void esp32c3_init_i2c(Esp32C3MachineState *ms)
     DeviceState *i2c_master = DEVICE(&ms->i2c);
     I2CBus *i2c_bus = I2C_BUS(qdev_get_child_bus(i2c_master, "i2c"));
     i2c_slave_create_simple(i2c_bus, "picsimlab_i2c", 0x00);
+    /* Without PICSimLab, domIOT's bridge plays the I2C devices */
+    if (picsimlab_i2c_event == place_holder2) {
+        picsimlab_i2c_event = domiot_bridge_i2c_event;
+    }
 }
 
 static void esp32c3_load_firmware(MachineState *machine)
