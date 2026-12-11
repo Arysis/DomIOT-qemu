@@ -42,6 +42,8 @@
  *   adc_in     {"channel","raw"}            an ADC channel's raw reading
  *   i2c_dev    {"bus","addr",...}           an I2C device the firmware can talk
  *                                           to (see "I2C devices" below)
+ *   wire_dev   {"gpio","type",...}          a DS18B20 or DHT on a GPIO, played
+ *                                           from the virtual clock (domiot_wire.c)
  *   query      {"id","what"}                clock | net_time | fired
  *   quit       {}
  *
@@ -93,6 +95,7 @@
 #include "sysemu/runstate.h"
 #include "hw/misc/domiot_bridge.h"
 #include "hw/misc/domiot_serial.h"
+#include "hw/misc/domiot_wire.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(DomiotBridge, DOMIOT_BRIDGE)
 
@@ -719,6 +722,8 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
         }
     } else if (!strcmp(kind, "i2c_dev")) {
         domiot_i2c_dev(in, &err);
+    } else if (!strcmp(kind, "wire_dev")) {
+        domiot_wire_dev(in, &err);
     } else if (!strcmp(kind, "query")) {
         const char *what = qdict_get_try_str(in, "what");
 
@@ -792,7 +797,7 @@ static void domiot_bridge_read(void *opaque, const uint8_t *buf, int size)
 static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
-        "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt",
+        "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();
