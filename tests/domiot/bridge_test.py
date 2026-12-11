@@ -12,6 +12,7 @@ which is enough to check the protocol itself:
     exact time, after every serial line written before it;
   - pin_in and adc_in are checked (GPIO number, ADC channel and 0..4095);
   - i2c_dev checks its tables (address, hex, size, stride) and can remove;
+  - wire_dev takes a DS18B20 or a DHT on a GPIO and checks them;
   - quit ends QEMU, and so does closing the socket.
 
 Usage: bridge_test.py QEMU
@@ -87,7 +88,7 @@ def main():
         hello = read(f)
         assert hello["msg"] == "hello" and hello["bridge"] == "domiot", hello
         assert hello["version"] == 1 and hello["machine"] == "esp32c3-picsimlab", hello
-        assert {"run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt"} <= set(hello["features"])
+        assert {"run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire"} <= set(hello["features"])
         send(f, "hello", version=1)
 
         send(f, "query", id=1, what="clock")
@@ -137,6 +138,15 @@ def main():
         assert "latch is at most 4" in read(f)["error"]
         send(f, "i2c_dev", id=17, addr=0x40, remove=True)
         assert read(f) == {"msg": "reply", "id": 17, "value": None}
+
+        send(f, "wire_dev", id=20, gpio=4, type="ds18b20", rom="28ff641e0f0000a8", temp_raw=342)
+        assert read(f) == {"msg": "reply", "id": 20, "value": None}
+        send(f, "wire_dev", id=21, gpio=5, type="dht", data="028c00e571")
+        assert read(f) == {"msg": "reply", "id": 21, "value": None}
+        send(f, "wire_dev", id=22, gpio=5, type="ds18b20", rom="28")
+        assert "needs its rom" in read(f)["error"]
+        send(f, "wire_dev", id=23, gpio=40, type="dht", data="0000000000")
+        assert read(f)["error"] == "wire_dev: a gpio 0 to 31"
 
         send(f, "setup", fast_idle=True)
         send(f, "run_until", t=SECOND // 100)
