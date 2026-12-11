@@ -130,6 +130,11 @@ def main():
         assert read(f)["error"] == '"0g" is not hex'
         send(f, "i2c_dev", id=16, addr=0x77, regs="00", stride=5)
         assert read(f)["error"] == "i2c_dev: stride 1 to 4"
+        send(f, "i2c_dev", id=18, addr=0x23, replies={"42.65.21": "1234"},
+             latch=["e0:40:42", "e0:60:65"])
+        assert read(f) == {"msg": "reply", "id": 18, "value": None}
+        send(f, "i2c_dev", id=19, addr=0x23, latch=["e0:40"])
+        assert "latch is at most 4" in read(f)["error"]
         send(f, "i2c_dev", id=17, addr=0x40, remove=True)
         assert read(f) == {"msg": "reply", "id": 17, "value": None}
 

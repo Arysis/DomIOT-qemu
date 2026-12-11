@@ -48,6 +48,10 @@
  *            returns the reply to the last write, else "default", then 0xff
  *            (AHT20, SHT31, BH1750)
  *   default  hex
+ *   latch    ["mask:match:init", ...] hex bytes: a one-byte write w with
+ *            (w & mask) == match is kept; a command device's reply key is
+ *            then the kept bytes and the last write, joined by dots, like
+ *            "42.65.21" (BH1750: its MTreg halves, then the mode)
  *   report   true: send each write as an "i2c" message (SSD1306, settings)
  *   remove   true: no device at that address any more
  *
@@ -246,6 +250,8 @@ typedef struct DomiotI2cDev {
     GHashTable *replies;        /* hex of a write -> GBytes */
     GBytes *dflt;
     bool report;
+    int latches;
+    uint8_t latch_mask[4], latch_match[4], latched[4];
     /* the transaction under way */
     GByteArray *wr;
     bool writing;
@@ -349,6 +355,25 @@ static void domiot_i2c_dev(QDict *in, Error **errp)
     if (dflt && !(dflt_bytes = domiot_unhex(dflt, DOMIOT_I2C_MAX_WRITE, errp))) {
         return;
     }
+    QList *latch = qdict_get_qlist(in, "latch");
+    int nlatch = 0;
+    unsigned lm[4], lv[4], li[4];
+
+    if (latch) {
+        const QListEntry *le;
+
+        QLIST_FOREACH_ENTRY(latch, le) {
+            QString *v = qobject_to(QString, qlist_entry_obj(le));
+
+            if (!v || nlatch == 4 ||
+                sscanf(qstring_get_str(v), "%2x:%2x:%2x", &lm[nlatch], &lv[nlatch],
+                       &li[nlatch]) != 3) {
+                error_setg(errp, "i2c_dev: latch is at most 4 \"mask:match:init\" (hex)");
+                return;
+            }
+            nlatch++;
+        }
+    }
     if (replies) {
         const QDictEntry *e;
 
@@ -400,6 +425,28 @@ static void domiot_i2c_dev(QDict *in, Error **errp)
     d->replies = g_steal_pointer(&table);
     d->dflt = g_steal_pointer(&dflt_bytes);
     d->report = qdict_get_try_bool(in, "report", false);
+    if (nlatch != d->latches) {         /* a new set of latches starts afresh */
+        for (int i = 0; i < nlatch; i++) {
+            d->latched[i] = li[i];
+        }
+    }
+    d->latches = nlatch;
+    for (int i = 0; i < nlatch; i++) {
+        d->latch_mask[i] = lm[i];
+        d->latch_match[i] = lv[i];
+    }
+}
+
+/* The key of a command device's reply: the latched bytes, then the last write */
+static char *domiot_i2c_key(DomiotI2cDev *d)
+{
+    GString *key = g_string_new(NULL);
+
+    for (int i = 0; i < d->latches; i++) {
+        g_string_append_printf(key, "%02x.", d->latched[i]);
+    }
+    g_string_append(key, d->last ? d->last : "");
+    return g_string_free(key, false);
 }
 
 static void domiot_i2c_end_write(DomiotI2cDev *d)
@@ -413,6 +460,11 @@ static void domiot_i2c_end_write(DomiotI2cDev *d)
     }
     g_free(d->last);
     d->last = domiot_hex(d->wr->data, d->wr->len);
+    for (int i = 0; d->wr->len == 1 && i < d->latches; i++) {
+        if ((d->wr->data[0] & d->latch_mask[i]) == d->latch_match[i]) {
+            d->latched[i] = d->wr->data[0];
+        }
+    }
     if (d->report && domiot_bridge_active()) {
         QDict *msg = domiot_bridge_event("i2c", domiot_bridge_now());
 
@@ -448,8 +500,8 @@ int domiot_bridge_i2c_event(uint8_t bus, uint8_t addr, uint16_t event)
         g_clear_pointer(&d->rd, g_bytes_unref);
         d->rd_pos = 0;
         if (!d->is_regs) {
-            GBytes *b = d->last && d->replies
-                ? g_hash_table_lookup(d->replies, d->last) : NULL;
+            g_autofree char *key = domiot_i2c_key(d);
+            GBytes *b = d->replies ? g_hash_table_lookup(d->replies, key) : NULL;
 
             b = b ? b : d->dflt;
             d->rd = b ? g_bytes_ref(b) : NULL;
