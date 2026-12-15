@@ -102,6 +102,34 @@ jobs:
           name: emulator
           path: emulator/
 
+  qemu-xtensa:
+    name: Build qemu-system-xtensa (classic ESP32)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev \
+            libgcrypt20-dev libslirp-dev python3-venv flex bison ccache
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-xtensa-${{ github.sha }}
+          restore-keys: ccache-xtensa-
+      - name: Build
+        run: |
+          export CCACHE_DIR=~/.cache/ccache
+          mkdir build && cd build
+          ../configure --target-list=xtensa-softmmu --enable-gcrypt --enable-slirp \
+            --disable-werror --disable-docs --disable-gtk --disable-sdl --cc="ccache gcc"
+          ninja qemu-system-xtensa
+      - name: Bridge test (classic ESP32, no firmware)
+        run: |
+          python3 tests/domiot/esp32_bridge_test.py build/qemu-system-xtensa
+        env:
+          DOMIOT_QEMU_ARGS: -L pc-bios
+
   tests:
     name: Sleep tests (${{ matrix.env }})
     needs: [firmware, qemu]

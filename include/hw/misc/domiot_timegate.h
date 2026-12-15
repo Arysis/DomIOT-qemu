@@ -18,4 +18,12 @@
  */
 int64_t domiot_timegate_next_deadline(void);
 
+/*
+ * Pause the machine now, from a vCPU thread or the main loop: no vCPU runs another
+ * instruction. vm_stop() from a vCPU thread stops only the current CPU at once; on a
+ * dual-core machine (the classic ESP32) the other one would run on until the main
+ * loop pauses it, past the time gate.
+ */
+void domiot_stop_machine(void);
+
 #endif

@@ -64,5 +64,5 @@
 # Since: 9.2
 ##
 { 'event': 'DOMIOT_WAKE',
-  'data': { 'cause': 'DomiotWakeCause', 'pins': 'uint32', 'deep': 'bool',
+  'data': { 'cause': 'DomiotWakeCause', 'pins': 'uint64', 'deep': 'bool',
             'clock-ns': 'int' } }

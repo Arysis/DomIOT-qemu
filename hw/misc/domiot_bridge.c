@@ -24,6 +24,8 @@
  *                                           its symbols as in the RMT RAM (hex,
  *                                           4 bytes each, little-endian)
  *   power   {"t","cpu","radio"}             run|sleep, on|off
+ *   uart    {"t","uart","data"}             bytes (hex) a raw UART sent, at most
+ *                                           5 ms (virtual) after the first one
  *   i2c     {"t","bus","addr","data"}      the firmware wrote "data" (hex) to an
  *                                           I2C device that asked for reports
  *   stop    {"t","gate","sleep","wake_at","gpio_high","gpio_low"}
@@ -35,7 +37,9 @@
  *
  * domIOT to the machine:
  *   hello      {"version"}
- *   setup      {"fast_idle"}                and the serial lines go to the bridge
+ *   setup      {"fast_idle","raw_uarts"}    and the serial lines go to the bridge;
+ *                                           raw_uarts: UARTs sent as bytes
+ *   uart_in    {"uart","data"}              bytes (hex) for a UART's receiver
  *   run_until  {"t"}                        arm the time gate at t (left out:
  *                                           keep it), then resume
  *   pin_in     {"gpio","level"}             drive an input pin
@@ -177,7 +181,25 @@ bool domiot_bridge_serial(int uart, int64_t t_ns, const char *line, bool eol)
     return true;
 }
 
-void domiot_bridge_wake(const char *cause, uint32_t pins, bool deep, int64_t t_ns)
+void domiot_bridge_uart(int uart, int64_t t_ns, const uint8_t *data, size_t len)
+{
+    QDict *msg;
+    g_autofree char *hex = NULL;
+
+    if (!domiot_bridge_active()) {
+        return;
+    }
+    hex = g_malloc(len * 2 + 1);
+    for (size_t i = 0; i < len; i++) {
+        snprintf(hex + i * 2, 3, "%02x", data[i]);
+    }
+    msg = domiot_bridge_event("uart", t_ns);
+    qdict_put_int(msg, "uart", uart);
+    qdict_put_str(msg, "data", hex);
+    domiot_bridge_send(the_bridge, msg);
+}
+
+void domiot_bridge_wake(const char *cause, uint64_t pins, bool deep, int64_t t_ns)
 {
     QDict *msg;
 
@@ -704,6 +726,22 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
     } else if (!strcmp(kind, "setup")) {
         QBool *fast = qbool_from_bool(qdict_get_try_bool(in, "fast_idle", false));
 
+        QList *raw = qdict_get_qlist(in, "raw_uarts");
+        uint32_t uarts = 0;
+
+        if (raw) {
+            QListEntry *e;
+
+            QLIST_FOREACH_ENTRY(raw, e) {
+                QNum *n = qobject_to(QNum, qlist_entry_obj(e));
+                int64_t u;
+
+                if (n && qnum_get_try_int(n, &u) && u >= 0 && u < 32) {
+                    uarts |= BIT(u);
+                }
+            }
+        }
+        domiot_serial_set_raw(uarts);
         domiot_serial_set_events(true);
         domiot_bridge_set("/machine/timegate", "fast-idle", QOBJECT(fast), &err);
         qobject_unref(fast);
@@ -736,6 +774,24 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
             error_setg(&err, "an ADC reading is 0 to 4095, not %" PRId64, raw);
         } else {
             adc_handler(channel, raw);
+        }
+    } else if (!strcmp(kind, "uart_in")) {
+        int64_t uart = qdict_get_try_int(in, "uart", -1);
+        const char *hex = qdict_get_try_str(in, "data");
+        size_t n = hex ? strlen(hex) : 0;
+        g_autofree uint8_t *bytes = g_malloc(n / 2 + 1);
+        bool ok = hex && n % 2 == 0;
+
+        for (size_t i = 0; ok && i < n / 2; i++) {
+            unsigned int v;
+
+            ok = sscanf(hex + i * 2, "%2x", &v) == 1;
+            bytes[i] = v;
+        }
+        if (!ok) {
+            error_setg(&err, "uart_in needs \"data\": an even number of hex digits");
+        } else if (!domiot_serial_rx(uart, bytes, n / 2)) {
+            error_setg(&err, "this machine has no UART %" PRId64, uart);
         }
     } else if (!strcmp(kind, "i2c_dev")) {
         domiot_i2c_dev(in, &err);
@@ -815,6 +871,7 @@ static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
+        "uart",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();

@@ -394,6 +394,7 @@ static void esp32_uart_realize(DeviceState *dev, Error **errp)
 {
     ESP32UARTState *s = ESP32_UART(dev);
     s->id = uart_num++;
+    domiot_serial_register(s->id, uart_receive, s);
     qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive,
                              uart_event, NULL, s, g_main_context_default_l, true);
 }

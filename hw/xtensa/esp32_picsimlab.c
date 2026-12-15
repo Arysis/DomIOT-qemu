@@ -26,6 +26,7 @@
 #include "hw/xtensa/esp32.h"
 #include "hw/misc/ssi_psram.h"
 #include "hw/sd/dwc_sdmmc.h"
+#include "hw/block/flash.h"
 #include "core-esp32/core-isa.h"
 #include "qemu/datadir.h"
 #include "qemu/main-loop.h"
@@ -45,6 +46,8 @@
 #include "chardev/char-fd.h"
 #endif
 #include "chardev/char-serial.h"
+#include "hw/misc/domiot_timegate.h"
+#include "hw/misc/domiot_bridge.h"
 
 #define TYPE_ESP32_SOC "xtensa.esp32-picsimlab"
 #define ESP32_SOC(obj) OBJECT_CHECK(Esp32SocState, (obj), TYPE_ESP32_SOC)
@@ -292,6 +295,12 @@ static void remove_cpu_watchpoints(XtensaCPU* xcs)
             xcs->env.cpu_watchpoint[i] = NULL;
         }
     }
+}
+
+/* domIOT: an output pin changed (no PICSimLab): tell the bridge */
+static void domiot_pout_irq_handler(void *opaque, int n, int level)
+{
+    domiot_bridge_pin(n, level);
 }
 
 static void esp32_dig_reset(void *opaque, int n, int level)
@@ -836,6 +845,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     qdev_connect_gpio_out_named(DEVICE(&s->spi[3]), SSI_GPIO_CS, 1 , spi_cs_irq[5]);
     qdev_connect_gpio_out_named(DEVICE(&s->spi[3]), SSI_GPIO_CS, 2 , spi_cs_irq[6]);
 
+    /* domIOT: the RTC hears the input pins change during a sleep */
+    s->gpio.input_changed = esp32_rtc_cntl_gpio_changed;
+    s->gpio.input_changed_opaque = &s->rtc_cntl;
+
+    if (!pinmap) {
+        /* domIOT: without PICSimLab, the output pins go to the bridge, by GPIO number */
+        qemu_irq *domiot_pout = qemu_allocate_irqs(domiot_pout_irq_handler, NULL, 34);
+
+        for (int gpio = 0; gpio < 34; gpio++) {
+            qdev_connect_gpio_out_named(DEVICE(&s->gpio), ESP32_GPIOS, gpio, domiot_pout[gpio]);
+        }
+    }
     if(pinmap){
       pdir_irq = qemu_allocate_irqs (pdir_irq_handler, NULL, pinmap[0]+1);
       pout_irq = qemu_allocate_irqs (pout_irq_handler, NULL, pinmap[0]+1);
@@ -1042,6 +1063,8 @@ static void esp32_machine_init_spi_flash(Esp32SocState *ss, BlockBackend* blk)
     qdev_realize_and_unref(flash_dev, spi_bus, &error_fatal);
     qdev_connect_gpio_out_named(spi_master, SSI_GPIO_CS, 0,
                                 qdev_get_gpio_in_named(flash_dev, SSI_GPIO_CS, 0));
+    /* domIOT: the cache reads the chip's bytes, not the drive (no blk_pread on a vCPU) */
+    ss->dport.flash_storage = m25p80_get_storage(flash_dev, &ss->dport.flash_size);
 }
 
 static void esp32_machine_init_psram(Esp32SocState *ss, uint32_t size_mbytes)
@@ -1157,6 +1180,11 @@ static void esp32_machine_init(MachineState *machine)
     }
 
     qdev_realize(DEVICE(ss), NULL, &error_fatal);
+
+    /* domIOT: the paths the orchestrator drives, as on the C3 */
+    object_property_add_const_link(OBJECT(machine), "rtccntl", OBJECT(&ss->rtc_cntl));
+    object_property_add_const_link(OBJECT(machine), "gpio", OBJECT(&ss->gpio));
+    object_property_add_child(OBJECT(machine), "timegate", object_new(TYPE_DOMIOT_TIMEGATE));
 
     if (blk) {
         esp32_machine_init_spi_flash(ss, blk);

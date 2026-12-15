@@ -265,7 +265,13 @@ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
             }
         } else {
             uint32_t phys_addr = mmu_entry * ESP32_CACHE_PAGE_SIZE;
-            blk_pread(crs->cache->dport->flash_blk, phys_addr, ESP32_CACHE_PAGE_SIZE, page, 0);
+            Esp32DportState *dport = crs->cache->dport;
+
+            if (dport->flash_storage && phys_addr + ESP32_CACHE_PAGE_SIZE <= dport->flash_size) {
+                memcpy(page, dport->flash_storage + phys_addr, ESP32_CACHE_PAGE_SIZE);
+            } else {
+                blk_pread(dport->flash_blk, phys_addr, ESP32_CACHE_PAGE_SIZE, page, 0);
+            }
             if (decrypt) {
                 esp32_flash_decrypt_inplace(flash_enc, phys_addr, page, ESP32_CACHE_PAGE_SIZE/4);
             }

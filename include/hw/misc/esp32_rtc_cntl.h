@@ -2,6 +2,7 @@
 
 #include "hw/hw.h"
 #include "hw/sysbus.h"
+#include "sysemu/runstate.h"
 #include "hw/registerfields.h"
 #include "qemu/timer.h"
 
@@ -100,7 +101,17 @@ typedef struct Esp32RtcCntlState {
     uint32_t mem_conf_reg;
     uint32_t mem_crc;
     bool mem_crc_finish;
+    /* domIOT: the orchestrator's view of the sleep (as on the C3) */
+    char *sleep_mode;           /* "jump" (default) or "wait" */
+    bool pause_on_sleep;
+    bool arm_on_resume;
+    bool jump_warned;
+    int64_t wake_deadline_ns;   /* QEMU_CLOCK_VIRTUAL, -1 without the timer */
+    uint64_t wake_pins;         /* GPIOs that woke the chip last */
+    VMChangeStateEntry *vm_state;
 } Esp32RtcCntlState;
+
+void esp32_rtc_cntl_gpio_changed(void *opaque, int n, int level);
 
 REG32(RTC_CNTL_OPTIONS0, 0x00)
     FIELD(RTC_CNTL_OPTIONS0, SW_SYS_RESET, 31, 1)

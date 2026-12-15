@@ -29,7 +29,20 @@ typedef struct DomiotSerialLine {
     int64_t start_ns;
 } DomiotSerialLine;
 
+/* Raw bytes are sent this long (virtual time) after the first one waiting */
+#define DOMIOT_SERIAL_RAW_NS (5 * SCALE_MS)
+
+typedef struct DomiotSerialPort {
+    void (*receive)(void *opaque, const uint8_t *buf, int size);
+    void *opaque;
+    GByteArray *raw;
+    int64_t raw_start_ns;
+} DomiotSerialPort;
+
 static bool events_on;
+static uint32_t raw_uarts;
+static DomiotSerialPort ports[DOMIOT_SERIAL_UARTS];
+static QEMUTimer *raw_timer;
 static DomiotSerialLine lines[DOMIOT_SERIAL_UARTS];
 static VMChangeStateEntry *vm_state_entry;
 
@@ -47,11 +60,55 @@ static void domiot_serial_emit(int uart, bool eol)
     g_string_truncate(l->text, 0);
 }
 
+static void domiot_serial_raw_flush(void)
+{
+    for (int i = 0; i < DOMIOT_SERIAL_UARTS; i++) {
+        DomiotSerialPort *p = &ports[i];
+
+        if (p->raw && p->raw->len) {
+            domiot_bridge_uart(i, p->raw_start_ns, p->raw->data, p->raw->len);
+            g_byte_array_set_size(p->raw, 0);
+        }
+    }
+}
+
+static void domiot_serial_raw_timer(void *opaque)
+{
+    domiot_serial_raw_flush();
+}
+
+void domiot_serial_set_raw(uint32_t uarts)
+{
+    raw_uarts = uarts;
+    if (uarts && !raw_timer) {
+        raw_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, domiot_serial_raw_timer, NULL);
+    }
+}
+
+void domiot_serial_register(int uart, void (*receive)(void *opaque, const uint8_t *buf,
+                                                      int size), void *opaque)
+{
+    if (uart >= 0 && uart < DOMIOT_SERIAL_UARTS) {
+        ports[uart].receive = receive;
+        ports[uart].opaque = opaque;
+    }
+}
+
+bool domiot_serial_rx(int uart, const uint8_t *buf, int size)
+{
+    if (uart < 0 || uart >= DOMIOT_SERIAL_UARTS || !ports[uart].receive) {
+        return false;
+    }
+    ports[uart].receive(ports[uart].opaque, buf, size);
+    return true;
+}
+
 void domiot_serial_flush(void)
 {
     if (!events_on) {
         return;
     }
+    domiot_serial_raw_flush();
     for (int i = 0; i < DOMIOT_SERIAL_UARTS; i++) {
         if (lines[i].text && lines[i].text->len) {
             domiot_serial_emit(i, false);
@@ -92,7 +149,26 @@ void domiot_serial_tx(int uart, uint8_t byte)
 {
     DomiotSerialLine *l;
 
-    if (!events_on || uart < 0 || uart >= DOMIOT_SERIAL_UARTS || byte == '\0') {
+    if (!events_on || uart < 0 || uart >= DOMIOT_SERIAL_UARTS) {
+        return;
+    }
+    if (raw_uarts & BIT(uart)) {
+        DomiotSerialPort *p = &ports[uart];
+
+        if (!p->raw) {
+            p->raw = g_byte_array_new();
+        }
+        if (!p->raw->len) {
+            p->raw_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            timer_mod_ns(raw_timer, p->raw_start_ns + DOMIOT_SERIAL_RAW_NS);
+        }
+        g_byte_array_append(p->raw, &byte, 1);
+        if (p->raw->len >= DOMIOT_SERIAL_MAX_LINE) {
+            domiot_serial_raw_flush();
+        }
+        return;
+    }
+    if (byte == '\0') {
         return;
     }
     l = &lines[uart];

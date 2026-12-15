@@ -22,6 +22,14 @@
 #include "hw/misc/esp32_reg.h"
 #include "hw/misc/esp32_rtc_cntl.h"
 #include "hw/gpio/esp32_gpio.h"
+#include "hw/core/cpu.h"
+#include "sysemu/runstate.h"
+#include "sysemu/cpus.h"
+#include "sysemu/cpu-timers.h"
+#include "qapi/visitor.h"
+#include "qapi/qapi-events-domiot.h"
+#include "hw/misc/domiot_timegate.h"
+#include "hw/misc/domiot_bridge.h"
 
 #define ESP32_RTC_PAD_POLL_NS (1 * SCALE_MS)
 
@@ -32,6 +40,7 @@ static const uint8_t esp32_rtc_io_gpio[ESP32_RTC_IO_COUNT] = {
 static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s);
 static void esp32_rtc_update_clk(Esp32RtcCntlState* s);
 static void esp32_rtc_sleep(Esp32RtcCntlState* s);
+static uint32_t esp32_rtc_pad_wakeups(Esp32RtcCntlState* s, uint32_t *ext1_pads);
 static uint32_t esp32_rtc_mem_crc(Esp32RtcCntlState* s);
 
 static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size)
@@ -306,13 +315,68 @@ static uint32_t esp32_rtc_pad_wakeups(Esp32RtcCntlState* s, uint32_t *ext1_pads)
     return cause;
 }
 
-static void esp32_rtc_wakeup(Esp32RtcCntlState* s, uint32_t cause)
+/* GPIO numbers of the RTC pads in a mask of pads */
+static uint64_t esp32_rtc_pads_to_gpios(uint32_t pads)
 {
+    uint64_t gpios = 0;
+
+    for (int channel = 0; channel < ESP32_RTC_IO_COUNT; channel++) {
+        if (pads & BIT(channel)) {
+            gpios |= BIT_ULL(esp32_rtc_io_gpio[channel]);
+        }
+    }
+    return gpios;
+}
+
+/*
+ * domIOT: the GPIOs enabled to wake the chip at a high (or low) level.
+ * ext1 "all low" needs every selected pad low; it is reported as the low mask.
+ */
+static uint64_t esp32_rtc_wake_gpios(Esp32RtcCntlState *s, bool high)
+{
+    uint64_t gpios = 0;
+
+    if (s->wakeup_ena & ESP32_RTC_EXT0_TRIG_EN) {
+        int channel = FIELD_EX32(s->rtc_io_ext_wakeup0_reg, RTC_IO_EXT_WAKEUP0, SEL);
+        bool level = FIELD_EX32(s->ext_wakeup_conf_reg, RTC_CNTL_EXT_WAKEUP_CONF, EXT_WAKEUP0_LV);
+
+        if (channel < ESP32_RTC_IO_COUNT && level == high) {
+            gpios |= BIT_ULL(esp32_rtc_io_gpio[channel]);
+        }
+    }
+    if (s->wakeup_ena & ESP32_RTC_EXT1_TRIG_EN) {
+        bool any_high = FIELD_EX32(s->ext_wakeup_conf_reg, RTC_CNTL_EXT_WAKEUP_CONF, EXT_WAKEUP1_LV);
+
+        if (any_high == high) {
+            gpios |= esp32_rtc_pads_to_gpios(s->ext_wakeup1_sel);
+        }
+    }
+    return gpios;
+}
+
+static bool esp32_rtc_jump_mode(Esp32RtcCntlState *s)
+{
+    return s->sleep_mode == NULL || strcmp(s->sleep_mode, "wait") != 0;
+}
+
+static void esp32_rtc_wakeup(Esp32RtcCntlState* s, uint32_t cause, uint64_t pins)
+{
+    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const bool by_timer = cause & ESP32_RTC_TIMER_TRIG_EN;
+
     timer_del(&s->wakeup_timer);
     timer_del(&s->pad_timer);
     s->sleeping = false;
+    s->arm_on_resume = false;
+    s->wake_deadline_ns = -1;
+    s->wake_pins = pins;
     s->state0_reg = FIELD_DP32(s->state0_reg, RTC_CNTL_STATE0, SLEEP_EN, 0);
     s->wakeup_cause = cause;
+    /* domIOT: the orchestrator writes the wake-up into its timeline */
+    qapi_event_send_domiot_wake(by_timer ? DOMIOT_WAKE_CAUSE_TIMER : DOMIOT_WAKE_CAUSE_GPIO,
+                                pins, true, now);
+    domiot_bridge_wake(by_timer ? "timer" : "gpio", pins, true, now);
+    domiot_bridge_cpu(true);
     esp32_rtc_update_cpu_stall(s);
     for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
         s->reset_cause[i] = ESP32_DEEPSLEEP_RESET;
@@ -320,22 +384,106 @@ static void esp32_rtc_wakeup(Esp32RtcCntlState* s, uint32_t cause)
     qemu_irq_pulse(s->dig_reset_req);
 }
 
-static void esp32_rtc_wakeup_timer_cb(void *opaque)
+/* A wake-up pad at its level ends the sleep; true if it did */
+static bool esp32_rtc_check_pads(Esp32RtcCntlState *s)
 {
-    esp32_rtc_wakeup(ESP32_RTC_CNTL(opaque), ESP32_RTC_TIMER_TRIG_EN);
+    uint32_t ext1_pads = 0;
+    uint32_t cause;
+    uint64_t pins = 0;
+
+    if (!s->sleeping || !s->gpio) {
+        return false;
+    }
+    cause = esp32_rtc_pad_wakeups(s, &ext1_pads);
+    if (!cause) {
+        return false;
+    }
+    s->ext_wakeup1_status = ext1_pads;
+    if (cause & ESP32_RTC_EXT0_TRIG_EN) {
+        int channel = FIELD_EX32(s->rtc_io_ext_wakeup0_reg, RTC_IO_EXT_WAKEUP0, SEL);
+
+        pins |= BIT_ULL(esp32_rtc_io_gpio[channel]);
+    }
+    pins |= esp32_rtc_pads_to_gpios(ext1_pads);
+    esp32_rtc_wakeup(s, cause, pins);
+    return true;
 }
 
+static void esp32_rtc_wakeup_timer_cb(void *opaque)
+{
+    Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
+
+    if (s->sleeping) {
+        esp32_rtc_wakeup(s, ESP32_RTC_TIMER_TRIG_EN, 0);
+    }
+}
+
+/* Waiting in real time: poll the pads, as the hardware samples them */
 static void esp32_rtc_pad_timer_cb(void *opaque)
 {
     Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
-    uint32_t ext1_pads = 0;
-    uint32_t cause = esp32_rtc_pad_wakeups(s, &ext1_pads);
 
-    if (cause) {
-        s->ext_wakeup1_status = ext1_pads;
-        esp32_rtc_wakeup(s, cause);
-    } else {
+    if (!esp32_rtc_check_pads(s) && s->sleeping) {
         timer_mod(&s->pad_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ESP32_RTC_PAD_POLL_NS);
+    }
+}
+
+/* domIOT: a pin set from QMP or the bridge wakes the chip at once */
+void esp32_rtc_cntl_gpio_changed(void *opaque, int n, int level)
+{
+    esp32_rtc_check_pads(ESP32_RTC_CNTL(opaque));
+}
+
+/* Jump mode: move the virtual clock to the alarm, or to an earlier time gate */
+static void esp32_rtc_jump(Esp32RtcCntlState *s)
+{
+    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const int64_t gate = domiot_timegate_next_deadline();
+    int64_t target = s->wake_deadline_ns;
+
+    if (gate > now && (target < 0 || gate < target)) {
+        target = gate;
+    }
+    if (target > now) {
+        cpu_virtual_clock_jump(target - now);
+    }
+}
+
+/* Start waiting for the wake-up: arm the alarm, then jump if allowed */
+static void esp32_rtc_arm(Esp32RtcCntlState *s)
+{
+    if (s->wake_deadline_ns >= 0) {
+        timer_mod(&s->wakeup_timer, s->wake_deadline_ns);
+    }
+    if (!esp32_rtc_jump_mode(s) || (icount_enabled() && icount_align_option)) {
+        if (esp32_rtc_jump_mode(s) && !s->jump_warned) {
+            warn_report("domiot: sleep-mode=jump is not possible with -icount align=on, "
+                        "the chip sleeps in real time");
+            s->jump_warned = true;
+        }
+        /* Pins only change from outside: still poll them, as before domIOT */
+        if (s->gpio && (s->wakeup_ena & (ESP32_RTC_EXT0_TRIG_EN | ESP32_RTC_EXT1_TRIG_EN))) {
+            timer_mod(&s->pad_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ESP32_RTC_PAD_POLL_NS);
+        }
+        return;
+    }
+    esp32_rtc_jump(s);
+}
+
+/* The machine resumes after a pause: carry on with a sleep in progress */
+static void esp32_rtc_vm_state_change(void *opaque, bool running, RunState state)
+{
+    Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
+
+    if (!running || !s->sleeping || esp32_rtc_check_pads(s)) {
+        return;
+    }
+    if (s->arm_on_resume) {
+        s->arm_on_resume = false;
+        esp32_rtc_arm(s);
+    } else if (esp32_rtc_jump_mode(s) && !(icount_enabled() && icount_align_option)) {
+        /* Stopped at a time gate: jump on to the alarm or the next gate */
+        esp32_rtc_jump(s);
     }
 }
 
@@ -346,16 +494,73 @@ static void esp32_rtc_sleep(Esp32RtcCntlState* s)
         return;
     }
     s->sleeping = true;
-    esp32_rtc_update_cpu_stall(s);
+    s->wake_deadline_ns = -1;
     if (s->wakeup_ena & ESP32_RTC_TIMER_TRIG_EN) {
         uint64_t ticks = ((uint64_t)FIELD_EX32(s->slp_timer1_reg, RTC_CNTL_SLP_TIMER1, SLP_VAL_HI) << 32) |
                          s->slp_timer0_reg;
-        timer_mod(&s->wakeup_timer, s->time_base_ns +
-                  muldiv64(ticks, NANOSECONDS_PER_SECOND, s->rtc_slowclk_freq));
+        s->wake_deadline_ns = s->time_base_ns +
+                              muldiv64(ticks, NANOSECONDS_PER_SECOND, s->rtc_slowclk_freq);
     }
-    if (s->gpio && (s->wakeup_ena & (ESP32_RTC_EXT0_TRIG_EN | ESP32_RTC_EXT1_TRIG_EN))) {
-        timer_mod(&s->pad_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    esp32_rtc_update_cpu_stall(s);
+    domiot_bridge_cpu(false);
+    if (esp32_rtc_check_pads(s)) {
+        /* A wake-up pin is already at its level */
+        return;
     }
+    if (s->pause_on_sleep) {
+        /* Let the orchestrator look first; arm when it resumes the machine */
+        s->arm_on_resume = true;
+        /* Both cores stop here: the other one must not run on past the sleep */
+        domiot_stop_machine();
+        return;
+    }
+    esp32_rtc_arm(s);
+}
+
+/* Read-only properties for the orchestrator */
+static char *esp32_rtc_get_sleep_state(Object *obj, Error **errp)
+{
+    return g_strdup(ESP32_RTC_CNTL(obj)->sleeping ? "deep-sleep" : "awake");
+}
+
+static char *esp32_rtc_get_wake_cause(Object *obj, Error **errp)
+{
+    Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
+
+    if (s->wakeup_cause & ESP32_RTC_TIMER_TRIG_EN) {
+        return g_strdup(DomiotWakeCause_str(DOMIOT_WAKE_CAUSE_TIMER));
+    }
+    if (s->wakeup_cause & (ESP32_RTC_EXT0_TRIG_EN | ESP32_RTC_EXT1_TRIG_EN)) {
+        return g_strdup(DomiotWakeCause_str(DOMIOT_WAKE_CAUSE_GPIO));
+    }
+    return g_strdup("none");
+}
+
+static void esp32_rtc_get_deadline(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
+    int64_t value = s->sleeping ? s->wake_deadline_ns : -1;
+
+    visit_type_int64(v, name, &value, errp);
+}
+
+static void esp32_rtc_get_gpio(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
+    uint64_t value = s->sleeping ? esp32_rtc_wake_gpios(s, opaque != NULL) : 0;
+
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void esp32_rtc_get_time(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
+    int64_t value = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->time_base_ns;
+
+    visit_type_int64(v, name, &value, errp);
 }
 
 static void esp32_rtc_update_clk(Esp32RtcCntlState* s)
@@ -388,6 +593,8 @@ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
     timer_del(&s->wakeup_timer);
     timer_del(&s->pad_timer);
     s->sleeping = false;
+    s->arm_on_resume = false;
+    s->wake_deadline_ns = -1;
     s->slp_timer0_reg = 0;
     s->slp_timer1_reg = 0;
     s->state0_reg = 0;
@@ -413,6 +620,15 @@ static void esp32_rtc_cntl_reset_exit(Object *obj, ResetType type)
 
 static void esp32_rtc_cntl_realize(DeviceState *dev, Error **errp)
 {
+    Esp32RtcCntlState *s = ESP32_RTC_CNTL(dev);
+
+    if (s->sleep_mode && strcmp(s->sleep_mode, "jump") != 0 &&
+        strcmp(s->sleep_mode, "wait") != 0) {
+        error_setg(errp, "sleep-mode must be \"jump\" or \"wait\", not \"%s\"",
+                   s->sleep_mode);
+        return;
+    }
+    s->vm_state = qemu_add_vm_change_state_handler(esp32_rtc_vm_state_change, s);
 }
 
 static void esp32_rtc_cntl_init(Object *obj)
@@ -429,6 +645,18 @@ static void esp32_rtc_cntl_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
     timer_init_ns(&s->wakeup_timer, QEMU_CLOCK_VIRTUAL, esp32_rtc_wakeup_timer_cb, s);
     timer_init_ns(&s->pad_timer, QEMU_CLOCK_VIRTUAL, esp32_rtc_pad_timer_cb, s);
+    s->wake_deadline_ns = -1;
+
+    /* domIOT: what the orchestrator reads when the chip falls asleep */
+    object_property_add_str(obj, "sleep-state", esp32_rtc_get_sleep_state, NULL);
+    object_property_add_str(obj, "wake-cause", esp32_rtc_get_wake_cause, NULL);
+    object_property_add(obj, "wake-deadline-ns", "int", esp32_rtc_get_deadline,
+                        NULL, NULL, NULL);
+    object_property_add(obj, "wake-gpio-high", "uint64", esp32_rtc_get_gpio, NULL, NULL,
+                        (void *)1);
+    object_property_add(obj, "wake-gpio-low", "uint64", esp32_rtc_get_gpio, NULL, NULL,
+                        NULL);
+    object_property_add(obj, "rtc-time-ns", "int", esp32_rtc_get_time, NULL, NULL, NULL);
     qdev_init_gpio_out_named(DEVICE(sbd), &s->dig_reset_req, ESP32_RTC_DIG_RESET_GPIO, 1);
     qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_reset_req[0], ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
     qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
@@ -450,6 +678,10 @@ static void esp32_rtc_cntl_init(Object *obj)
 static Property esp32_rtc_cntl_properties[] = {
     DEFINE_PROP_LINK("gpio", Esp32RtcCntlState, gpio, TYPE_ESP32_GPIO, Esp32GpioState *),
     DEFINE_PROP_LINK("fast-mem", Esp32RtcCntlState, fast_mem, TYPE_MEMORY_REGION, MemoryRegion *),
+    /* domIOT: "jump" skips a sleep at once (to a time gate if earlier), "wait" sleeps */
+    DEFINE_PROP_STRING("sleep-mode", Esp32RtcCntlState, sleep_mode),
+    /* domIOT: pause the machine when the chip falls asleep, so domIOT looks first */
+    DEFINE_PROP_BOOL("pause-on-sleep", Esp32RtcCntlState, pause_on_sleep, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 

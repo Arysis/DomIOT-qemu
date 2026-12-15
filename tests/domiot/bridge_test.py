@@ -88,7 +88,8 @@ def main():
         hello = read(f)
         assert hello["msg"] == "hello" and hello["bridge"] == "domiot", hello
         assert hello["version"] == 1 and hello["machine"] == "esp32c3-picsimlab", hello
-        assert {"run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi"} <= set(hello["features"])
+        assert {"run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire",
+                "spi", "uart"} <= set(hello["features"])
         send(f, "hello", version=1)
 
         send(f, "query", id=1, what="clock")
@@ -172,6 +173,29 @@ def main():
               flush=True)
 
         # The orchestrator goes away: QEMU ends with it
+        # A raw UART: its bytes as they are, in uart messages; uart_in feeds it
+        proc, sock, f = start(qemu)
+        read(f)
+        send(f, "setup", raw_uarts=[0])
+        send(f, "run_until", t=SECOND // 100)
+        raw, msg = b"", read(f, skip_serial=False)
+        while msg["msg"] == "uart":
+            assert msg["uart"] == 0 and msg["t"] <= SECOND // 100, msg
+            raw += bytes.fromhex(msg["data"])
+            msg = read(f, skip_serial=False)
+        assert msg["msg"] == "stop", msg
+        assert raw.startswith(b"ESP-ROM:esp32c3") and b"\r\n" in raw, raw[:40]
+        send(f, "uart_in", id=30, uart=0, data="1341")
+        assert read(f) == {"msg": "reply", "id": 30, "value": None}
+        send(f, "uart_in", id=31, uart=7, data="00")
+        assert read(f)["error"] == "this machine has no UART 7"
+        send(f, "uart_in", id=32, uart=0, data="134")
+        assert "even number of hex digits" in read(f)["error"]
+        send(f, "quit")
+        assert proc.wait(30) == 0
+        sock.close()
+        print("OK: raw UART bytes and uart_in", flush=True)
+
         proc, sock, f = start(qemu)
         read(f)
         f.close()  # the socket closes with its last file
