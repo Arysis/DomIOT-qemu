@@ -1053,7 +1053,13 @@ uint64_t esp_gdma_read_chan_register(ESPGdmaState* state, uint32_t dir, uint32_t
         case GDMA_CONF1_REG:            return s->conf1;
         case GDMA_FIFO_ST_REG:          return s->status;
         case GDMA_POP_REG:              return s->push_pop;
-        case GDMA_LINK_REG:             return s->link;
+        /* STOP, START and RESTART read as 0, as on the chip: ESP-IDF's bitfield
+         * writes read the register back and must not give them again */
+        case GDMA_LINK_REG:             return s->link & ~(dir == ESP_GDMA_IN_IDX ?
+                                            (R_GDMA_IN_LINK_STOP_MASK | R_GDMA_IN_LINK_START_MASK |
+                                             R_GDMA_IN_LINK_RESTART_MASK) :
+                                            (R_GDMA_OUT_LINK_STOP_MASK | R_GDMA_OUT_LINK_START_MASK |
+                                             R_GDMA_OUT_LINK_RESTART_MASK));
         case GDMA_STATE_REG:            return s->state;
         case GDMA_SUC_EOF_DESC_REG:     return s->suc_eof_desc_addr;
         case GDMA_ERR_EOF_DESC_REG:     return s->err_eof_desc_addr;
