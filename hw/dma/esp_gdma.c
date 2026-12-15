@@ -296,11 +296,24 @@ bool esp_gdma_find_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir, uint3
     if (dir < 0 || dir >= ESP_GDMA_CONF_COUNT) {
         return false;
     }
+    /* A channel the driver let go may keep its peripheral: the one whose link
+     * runs comes first */
+    int found = -1;
+
     for (int i = 0; i < class->m_channel_count; i++) {
         if (FIELD_EX32(s->ch_conf[dir][i].peripheral, GDMA_PERI_SEL, PERI_SEL) == periph) {
-            *chan = i;
-            return true;
+            if (s->ch_conf[dir][i].stream_on) {
+                *chan = i;
+                return true;
+            }
+            if (found < 0) {
+                found = i;
+            }
         }
+    }
+    if (found >= 0) {
+        *chan = found;
+        return true;
     }
     return false;
 }
@@ -335,6 +348,11 @@ static bool esp_gdma_stream_descr(ESPGdmaState *s, uint32_t dir, uint32_t chan, 
         return false;
     }
     if (!esp_gdma_read_descr(s, state->stream_next, node) || (check && !node->config.owner)) {
+        if (getenv("DOMIOT_I2S_TRACE")) {
+            fprintf(stderr, "domiot gdma: %s ch%u stream stops at 0x%08x (owner %u, check %d)\n",
+                    dir == ESP_GDMA_IN_IDX ? "in" : "out", chan, state->stream_next,
+                    node->config.owner, check);
+        }
         esp_gdma_set_status(&state->int_state, dir == ESP_GDMA_IN_IDX ?
                             R_GDMA_INTERRUPT_IN_DSCR_ERR_MASK : R_GDMA_INTERRUPT_OUT_DSCR_ERR_MASK);
         state->stream_on = false;

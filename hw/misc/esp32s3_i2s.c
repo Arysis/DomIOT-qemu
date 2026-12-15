@@ -217,9 +217,22 @@ static void i2s_start_stop(ESP32S3I2SState *s, bool tx, bool start)
     d->running = start;
     if (start) {
         i2s_config(s, tx, d);
+        if (getenv("DOMIOT_I2S_TRACE")) {
+            uint32_t chan = 99;
+            const int dir = tx ? ESP_GDMA_OUT_IDX : ESP_GDMA_IN_IDX;
+            const bool ok = s->gdma && esp_gdma_find_periph(s->gdma, GDMA_I2S0 + s->port, dir, &chan);
+
+            fprintf(stderr, "domiot i2s%u: %s starts, %d Hz %d bits %d ch, gdma %s ch%u size %d\n",
+                    s->port, tx ? "tx" : "rx", d->rate, d->bits, d->channels,
+                    ok ? "found" : "none", chan,
+                    ok ? esp_gdma_stream_size(s->gdma, dir, chan) : -2);
+        }
         timer_mod(d->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + i2s_duration_ns(d, 0) + 1000);
     } else {
         timer_del(d->timer);
+        if (getenv("DOMIOT_I2S_TRACE")) {
+            fprintf(stderr, "domiot i2s%u: %s stops\n", s->port, tx ? "tx" : "rx");
+        }
     }
 }
 
