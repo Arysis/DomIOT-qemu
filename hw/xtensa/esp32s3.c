@@ -69,6 +69,7 @@
 
 #include "hw/misc/esp32c3_jtag.h"
 #include "hw/display/esp_rgb.h"
+#include "hw/misc/domiot_timegate.h"
 
 #define TYPE_ESP32S3_SOC "xtensa.esp32s3"
 #define ESP32S3_SOC(obj) OBJECT_CHECK(Esp32s3SocState, (obj), TYPE_ESP32S3_SOC)
@@ -774,6 +775,10 @@ static void esp32s3_machine_init(MachineState *machine)
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
     }
+
+    /* domIOT: the paths the orchestrator drives, as on the C3 and the ESP32 */
+    object_property_add_const_link(OBJECT(machine), "gpio", OBJECT(&ss->gpio));
+    object_property_add_child(OBJECT(machine), "timegate", object_new(TYPE_DOMIOT_TIMEGATE));
 
     {
         qdev_realize(DEVICE(&ss->rng), &ss->periph_bus, &error_fatal);
