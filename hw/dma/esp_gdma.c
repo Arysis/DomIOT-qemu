@@ -289,6 +289,143 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
 }
 
 
+bool esp_gdma_find_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir, uint32_t *chan)
+{
+    const ESPGdmaClass *class = ESP_GDMA_GET_CLASS(s);
+
+    if (dir < 0 || dir >= ESP_GDMA_CONF_COUNT) {
+        return false;
+    }
+    for (int i = 0; i < class->m_channel_count; i++) {
+        if (FIELD_EX32(s->ch_conf[dir][i].peripheral, GDMA_PERI_SEL, PERI_SEL) == periph) {
+            *chan = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The channel's link was (re)started: where its stream goes on from */
+static void esp_gdma_stream_link(ESPGdmaState *s, uint32_t dir, uint32_t chan, uint32_t value)
+{
+    DmaConfigState *state = &s->ch_conf[dir][chan];
+    const uint32_t start = dir == ESP_GDMA_IN_IDX ? R_GDMA_IN_LINK_START_MASK : R_GDMA_OUT_LINK_START_MASK;
+    const uint32_t restart = dir == ESP_GDMA_IN_IDX ? R_GDMA_IN_LINK_RESTART_MASK : R_GDMA_OUT_LINK_RESTART_MASK;
+    const uint32_t stop = dir == ESP_GDMA_IN_IDX ? R_GDMA_IN_LINK_STOP_MASK : R_GDMA_OUT_LINK_STOP_MASK;
+
+    if (value & stop) {
+        state->stream_on = false;
+    } else if (value & start) {
+        state->stream_next = ((ESP_GDMA_RAM_ADDR >> 20) << 20) |
+                             FIELD_EX32(value, GDMA_OUT_LINK, ADDR);
+        state->stream_on = true;
+    } else if ((value & restart) && state->desc_addr) {
+        state->stream_next = state->desc_addr;
+        state->stream_on = true;
+    }
+}
+
+/* The next descriptor of a running stream, or false (and the error raised) */
+static bool esp_gdma_stream_descr(ESPGdmaState *s, uint32_t dir, uint32_t chan, GdmaLinkedList *node)
+{
+    DmaConfigState *state = &s->ch_conf[dir][chan];
+    const bool check = FIELD_EX32(state->conf1, GDMA_OUT_CONF1, CHECK_OWNER);
+
+    if (!state->stream_on) {
+        return false;
+    }
+    if (!esp_gdma_read_descr(s, state->stream_next, node) || (check && !node->config.owner)) {
+        esp_gdma_set_status(&state->int_state, dir == ESP_GDMA_IN_IDX ?
+                            R_GDMA_INTERRUPT_IN_DSCR_ERR_MASK : R_GDMA_INTERRUPT_OUT_DSCR_ERR_MASK);
+        state->stream_on = false;
+        return false;
+    }
+    return true;
+}
+
+/* A stream's descriptor is done: on to the next, which may end the list */
+static void esp_gdma_stream_advance(ESPGdmaState *s, uint32_t dir, uint32_t chan, GdmaLinkedList *node)
+{
+    DmaConfigState *state = &s->ch_conf[dir][chan];
+
+    esp_gdma_push_descriptor(s, chan, dir, state->stream_next);
+    state->stream_next = node->next_addr;
+    if (!node->next_addr) {
+        state->stream_on = false;
+    }
+}
+
+int esp_gdma_stream_size(ESPGdmaState *s, uint32_t dir, uint32_t chan)
+{
+    GdmaLinkedList node;
+
+    if (!esp_gdma_stream_descr(s, dir, chan, &node)) {
+        return -1;
+    }
+    return dir == ESP_GDMA_IN_IDX ? node.config.size : node.config.length;
+}
+
+int esp_gdma_stream_out(ESPGdmaState *s, uint32_t chan, uint8_t *buffer, uint32_t size)
+{
+    DmaConfigState *state = &s->ch_conf[ESP_GDMA_OUT_IDX][chan];
+    const uint32_t addr = state->stream_next;
+    GdmaLinkedList node;
+    uint32_t mask = R_GDMA_INTERRUPT_OUT_DONE_MASK;
+    uint32_t n;
+
+    if (!esp_gdma_stream_descr(s, ESP_GDMA_OUT_IDX, chan, &node)) {
+        return -1;
+    }
+    n = MIN(node.config.length, size);
+    if (n && !esp_gdma_read_guest(s, node.buf_addr, buffer, n)) {
+        esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_OUT_DSCR_ERR_MASK);
+        state->stream_on = false;
+        return -1;
+    }
+    if (FIELD_EX32(state->conf0, GDMA_OUT_CONF0, AUTO_WRBACK)) {
+        node.config.owner = 0;
+        esp_gdma_write_descr(s, addr, &node);
+    }
+    if (node.config.suc_eof) {
+        state->suc_eof_desc_addr = addr;
+        mask |= R_GDMA_INTERRUPT_OUT_EOF_MASK;
+    }
+    esp_gdma_stream_advance(s, ESP_GDMA_OUT_IDX, chan, &node);
+    if (!state->stream_on) {
+        mask |= R_GDMA_INTERRUPT_OUT_TOTAL_EOF_MASK;
+    }
+    esp_gdma_set_status(&state->int_state, mask);
+    return n;
+}
+
+int esp_gdma_stream_in(ESPGdmaState *s, uint32_t chan, const uint8_t *data, uint32_t size)
+{
+    DmaConfigState *state = &s->ch_conf[ESP_GDMA_IN_IDX][chan];
+    const uint32_t addr = state->stream_next;
+    GdmaLinkedList node;
+    uint32_t n;
+
+    if (!esp_gdma_stream_descr(s, ESP_GDMA_IN_IDX, chan, &node)) {
+        return -1;
+    }
+    n = MIN(node.config.size, size);
+    if (n && !esp_gdma_write_guest(s, node.buf_addr, (void *)data, n)) {
+        esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DSCR_ERR_MASK);
+        state->stream_on = false;
+        return -1;
+    }
+    node.config.length = n;
+    node.config.suc_eof = 1;
+    node.config.owner = 0;
+    esp_gdma_write_descr(s, addr, &node);
+    state->suc_eof_desc_addr = addr;
+    esp_gdma_stream_advance(s, ESP_GDMA_IN_IDX, chan, &node);
+    esp_gdma_set_status(&state->int_state, R_GDMA_INTERRUPT_IN_DONE_MASK |
+                                           R_GDMA_INTERRUPT_IN_SUC_EOF_MASK);
+    return n;
+}
+
+
 /**
  * @brief Read data from guest RAM pointed by the linked list configured in the given DmaConfigState index.
  *        `size` bytes will be read and stored in `buffer`.
@@ -804,6 +941,7 @@ static void esp_gdma_write_chan_conf(ESPGdmaState *state, uint32_t dir, uint32_t
 
         case GDMA_LINK_REG:
             s->link = value;
+            esp_gdma_stream_link(state, dir, chan, value);
             /* For IN and OUT, the START bit is not at the same offset, so we need to test both separately */
             start_mask   = (dir == ESP_GDMA_IN_IDX) ? R_GDMA_IN_LINK_START_MASK   : R_GDMA_OUT_LINK_START_MASK;
             restart_mask = (dir == ESP_GDMA_IN_IDX) ? R_GDMA_IN_LINK_RESTART_MASK : R_GDMA_OUT_LINK_RESTART_MASK;

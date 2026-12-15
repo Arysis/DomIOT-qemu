@@ -128,6 +128,7 @@ jobs:
         run: |
           python3 tests/domiot/esp32_bridge_test.py build/qemu-system-xtensa
           python3 tests/domiot/s3_bridge_test.py build/qemu-system-xtensa
+          python3 tests/domiot/s3_i2s_test.py build/qemu-system-xtensa
         env:
           DOMIOT_QEMU_ARGS: -L pc-bios
 
