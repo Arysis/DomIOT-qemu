@@ -510,11 +510,8 @@ static void esp32_rtc_sleep(Esp32RtcCntlState* s)
     if (s->pause_on_sleep) {
         /* Let the orchestrator look first; arm when it resumes the machine */
         s->arm_on_resume = true;
-        if (current_cpu) {
-            cpu_exit(current_cpu);
-        }
-        cpu_virtual_clock_hold();
-        vm_stop(RUN_STATE_PAUSED);
+        /* Both cores stop here: the other one must not run on past the sleep */
+        domiot_stop_machine();
         return;
     }
     esp32_rtc_arm(s);

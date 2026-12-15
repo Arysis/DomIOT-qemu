@@ -34,6 +34,7 @@
 #include "qom/object.h"
 #include "sysemu/cpu-timers.h"
 #include "sysemu/runstate.h"
+#include "hw/core/cpu.h"
 #include "hw/misc/domiot_timegate.h"
 #include "hw/misc/domiot_serial.h"
 
@@ -67,6 +68,26 @@ static void domiot_timegate_update_limit(void)
     cpu_virtual_clock_set_limit(domiot_timegate_next_deadline());
 }
 
+void domiot_stop_machine(void)
+{
+    CPUState *cpu;
+
+    /* No idle warp may move the clock until the main loop has stopped */
+    cpu_virtual_clock_hold();
+    if (current_cpu) {
+        /*
+         * A vCPU thread, with the BQL: with TCG round robin every vCPU runs on this
+         * thread, so marking them all stopped keeps the next ones from running.
+         */
+        CPU_FOREACH(cpu) {
+            cpu->stop = true;
+            cpu_exit(cpu);
+        }
+    }
+    /* From a vCPU thread this stops the CPU at once and asks the main loop */
+    vm_stop(RUN_STATE_PAUSED);
+}
+
 static void domiot_timegate_cb(void *opaque)
 {
     DomiotTimeGate *g = opaque;
@@ -74,10 +95,7 @@ static void domiot_timegate_cb(void *opaque)
     g->deadline_ns = -1;
     domiot_timegate_update_limit();
     g->fired++;
-    /* No idle warp may move the clock until the main loop has stopped */
-    cpu_virtual_clock_hold();
-    /* From a vCPU thread this stops the CPU at once and asks the main loop */
-    vm_stop(RUN_STATE_PAUSED);
+    domiot_stop_machine();
 }
 
 static void domiot_timegate_get_deadline(Object *obj, Visitor *v, const char *name,
