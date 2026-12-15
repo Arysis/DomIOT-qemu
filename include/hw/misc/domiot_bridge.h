@@ -18,7 +18,10 @@ bool domiot_bridge_active(void);
 bool domiot_bridge_serial(int uart, int64_t t_ns, const char *line, bool eol);
 
 /* The RTC woke the chip (DOMIOT_WAKE's fields) */
-void domiot_bridge_wake(const char *cause, uint32_t pins, bool deep, int64_t t_ns);
+/* Bytes a raw UART sent (domiot_serial_set_raw) */
+void domiot_bridge_uart(int uart, int64_t t_ns, const uint8_t *data, size_t len);
+
+void domiot_bridge_wake(const char *cause, uint64_t pins, bool deep, int64_t t_ns);
 
 /* An output pin the firmware drives; sent when its level changes */
 void domiot_bridge_pin(int gpio, int level);

@@ -21,4 +21,17 @@ void domiot_serial_flush(void);
 void domiot_serial_set_events(bool on);
 bool domiot_serial_events(void);
 
+/*
+ * Raw UARTs (a terminal such as a Minitel): their bytes go to the bridge as
+ * they are, in "uart" messages, not cut into lines.
+ */
+void domiot_serial_set_raw(uint32_t uarts);
+
+/* A UART registers how to feed it bytes from outside */
+void domiot_serial_register(int uart, void (*receive)(void *opaque, const uint8_t *buf,
+                                                      int size), void *opaque);
+
+/* Bytes for UART @uart's receiver; false if this machine has no such UART */
+bool domiot_serial_rx(int uart, const uint8_t *buf, int size);
+
 #endif

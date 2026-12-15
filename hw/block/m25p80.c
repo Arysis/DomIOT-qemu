@@ -1914,6 +1914,21 @@ static void m25p80_register_types(void)
 
 type_init(m25p80_register_types)
 
+/*
+ * domIOT: the chip's bytes as the guest sees them. The ESP32 cache reads
+ * pages from here: a blk_pread from the vCPU thread can deadlock with the
+ * main loop, and it may miss a write not yet flushed to the drive.
+ */
+uint8_t *m25p80_get_storage(DeviceState *dev, uint32_t *size)
+{
+    Flash *s = M25P80(dev);
+
+    if (size) {
+        *size = s->size;
+    }
+    return s->storage;
+}
+
 BlockBackend *m25p80_get_blk(DeviceState *dev)
 {
     return M25P80(dev)->blk;

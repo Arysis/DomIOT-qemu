@@ -60,6 +60,9 @@ typedef struct Esp32DportState {
     Esp32CacheState cache_state[ESP32_CPU_COUNT];
     MemoryRegion psram;         /* Shared between the CPUs: the actual memory region for PSRAM */
     BlockBackend *flash_blk;
+    /* domIOT: the flash chip's bytes in RAM (m25p80), read by the cache */
+    uint8_t *flash_storage;
+    uint32_t flash_size;
     Esp32FlashEncryptionState *flash_enc;
     qemu_irq appcpu_stall_req;
     qemu_irq appcpu_reset_req;

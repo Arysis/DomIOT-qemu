@@ -67,5 +67,6 @@ uint32_t nand_getbuswidth(DeviceState *dev);
 #define TYPE_M25P80 "m25p80-generic"
 
 BlockBackend *m25p80_get_blk(DeviceState *dev);
+uint8_t *m25p80_get_storage(DeviceState *dev, uint32_t *size);
 
 #endif
