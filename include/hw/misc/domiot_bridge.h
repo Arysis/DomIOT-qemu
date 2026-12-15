@@ -49,4 +49,16 @@ void domiot_bridge_set_adc_handler(void (*set)(int channel, int raw), int channe
  */
 int domiot_bridge_i2c_event(uint8_t bus, uint8_t addr, uint16_t event);
 
+/*
+ * I2S audio (ADR 0019 of domIOT). The machine sends "i2s" {"t","port","rate",
+ * "bits","channels","data"}: what the firmware played, as the DMA held it (hex,
+ * little-endian samples, the channels interleaved), and leaves out the chunks
+ * that are silent. "i2s_in" {"port","rate","data"} queues 16-bit mono samples
+ * (hex) for a microphone; the machine converts them to the firmware's format.
+ */
+void domiot_bridge_i2s(int port, int64_t t_ns, int rate, int bits, int channels,
+                       const uint8_t *data, size_t len);
+void domiot_bridge_set_i2s_handler(void (*in)(int port, int rate, const int16_t *samples,
+                                              size_t n, Error **errp));
+
 #endif

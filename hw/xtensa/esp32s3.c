@@ -53,6 +53,7 @@
 #include "hw/nvram/esp32s3_efuse.h"
 #include "hw/xtensa/esp32s3_clk.h"
 #include "hw/dma/esp32s3_gdma.h"
+#include "hw/misc/esp32s3_i2s.h"
 #include "hw/misc/esp32s3_sha.h"
 #include "hw/misc/esp32s3_aes.h"
 #include "hw/misc/esp32s3_rsa.h"
@@ -69,6 +70,7 @@
 
 #include "hw/misc/esp32c3_jtag.h"
 #include "hw/display/esp_rgb.h"
+#include "hw/misc/domiot_timegate.h"
 
 #define TYPE_ESP32S3_SOC "xtensa.esp32s3"
 #define ESP32S3_SOC(obj) OBJECT_CHECK(Esp32s3SocState, (obj), TYPE_ESP32S3_SOC)
@@ -137,6 +139,7 @@ typedef struct Esp32s3SocState {
     ESP32S3EfuseState efuse;
     ESP32S3ClockState clock;
     ESP32S3GdmaState gdma;
+    ESP32S3I2SState i2s[2];
     ESP32S3ShaState sha;
     ESP32S3AesState aes;
     ESP32S3RsaState rsa;
@@ -645,6 +648,11 @@ static void esp32s3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
 
     object_initialize_child(OBJECT(ss), "gdma", &ss->gdma, TYPE_ESP32S3_GDMA);
+    for (int i = 0; i < ARRAY_SIZE(ss->i2s); i++) {
+        g_autofree char *name = g_strdup_printf("i2s%d", i);
+
+        object_initialize_child(OBJECT(ss), name, &ss->i2s[i], TYPE_ESP32S3_I2S);
+    }
     object_initialize_child(OBJECT(ss), "sha", &ss->sha, TYPE_ESP32S3_SHA);
     object_initialize_child(OBJECT(ss), "aes", &ss->aes, TYPE_ESP32S3_AES);
     object_initialize_child(OBJECT(ss), "rsa", &ss->rsa, TYPE_ESP32S3_RSA);
@@ -775,6 +783,10 @@ static void esp32s3_machine_init(MachineState *machine)
         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
     }
 
+    /* domIOT: the paths the orchestrator drives, as on the C3 and the ESP32 */
+    object_property_add_const_link(OBJECT(machine), "gpio", OBJECT(&ss->gpio));
+    object_property_add_child(OBJECT(machine), "timegate", object_new(TYPE_DOMIOT_TIMEGATE));
+
     {
         qdev_realize(DEVICE(&ss->rng), &ss->periph_bus, &error_fatal);
         esp32s3_soc_add_periph_device(sys_mem, &ss->rng, ESP32S3_RNG_BASE);
@@ -796,6 +808,15 @@ static void esp32s3_machine_init(MachineState *machine)
                                         qdev_get_gpio_in(intmatrix_dev, ETS_DMA_OUT_CH0_INTR_SOURCE + i));
         }
    }
+
+    /* domIOT: I2S 0 and 1 on the GDMA, their audio on the bridge */
+    for (int i = 0; i < ARRAY_SIZE(ss->i2s); i++) {
+        qdev_prop_set_uint32(DEVICE(&ss->i2s[i]), "port", i);
+        object_property_set_link(OBJECT(&ss->i2s[i]), "gdma", OBJECT(&ss->gdma), &error_abort);
+        sysbus_realize(SYS_BUS_DEVICE(&ss->i2s[i]), &error_fatal);
+        memory_region_add_subregion_overlap(sys_mem, i ? DR_REG_I2S1_BASE : DR_REG_I2S_BASE,
+                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->i2s[i]), 0), 1);
+    }
 
     /* SHA realization */
     {

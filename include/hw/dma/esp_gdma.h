@@ -109,6 +109,9 @@ typedef struct {
     uint32_t peripheral;
     /* Interrupt related registers */
     DmaIntState int_state;
+    /* domIOT: streaming peripherals (I2S) move one descriptor at a time */
+    uint32_t stream_next;       // guest address of the next descriptor to process
+    bool stream_on;             // the link was started and has not ended or stopped
 } DmaConfigState;
 
 
@@ -157,6 +160,25 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
 
 bool esp_gdma_read_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
 bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
+
+/*
+ * domIOT: streaming peripherals such as I2S, whose links are circular lists the
+ * peripheral moves along at its own pace, one descriptor at a time, from where the
+ * channel stopped. Each finished descriptor raises DONE, and EOF when it ends a
+ * frame (OUT: its suc_eof bit; IN: always, the peripheral's EOF is one buffer).
+ *
+ * esp_gdma_find_periph: the channel set to `periph` in direction `dir`.
+ * esp_gdma_stream_size: bytes the next descriptor holds (OUT) or takes (IN), or
+ *                       -1 when the channel's link is not running.
+ * esp_gdma_stream_out:  copies the next OUT descriptor's bytes (at most `size`)
+ *                       into `buffer`; returns their number, or -1.
+ * esp_gdma_stream_in:   fills the next IN descriptor with `size` bytes at most of
+ *                       `data`; returns their number, or -1.
+ */
+bool esp_gdma_find_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir, uint32_t *chan);
+int esp_gdma_stream_size(ESPGdmaState *s, uint32_t dir, uint32_t chan);
+int esp_gdma_stream_out(ESPGdmaState *s, uint32_t chan, uint8_t *buffer, uint32_t size);
+int esp_gdma_stream_in(ESPGdmaState *s, uint32_t chan, const uint8_t *data, uint32_t size);
 
 
 /**

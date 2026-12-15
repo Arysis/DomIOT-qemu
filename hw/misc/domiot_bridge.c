@@ -48,6 +48,10 @@
  *                                           to (see "I2C devices" below)
  *   (the machine to domIOT also sends "spi" {"t","bus","data"}: each SPI
  *   master transaction's bytes)
+ *   i2s_in     {"port","rate","data"}       16-bit mono samples (hex) for a
+ *                                           microphone; the machine sends "i2s"
+ *                                           {"t","port","rate","bits","channels",
+ *                                           "data"} for what the firmware played
  *   wire_dev   {"gpio","type",...}          a DS18B20 or DHT on a GPIO, played
  *                                           from the virtual clock (domiot_wire.c)
  *   query      {"id","what"}                clock | net_time | fired
@@ -124,6 +128,8 @@ static DomiotBridge *the_bridge;
 static char *domiot_hex(const uint8_t *data, size_t len);
 static void (*adc_handler)(int channel, int raw);
 static int adc_channels;
+static void (*i2s_handler)(int port, int rate, const int16_t *samples, size_t n,
+                            Error **errp);
 
 /* --- Sending ------------------------------------------------------------- */
 
@@ -327,6 +333,63 @@ void domiot_bridge_set_adc_handler(void (*set)(int channel, int raw), int channe
 {
     adc_handler = set;
     adc_channels = channels;
+}
+
+void domiot_bridge_i2s(int port, int64_t t_ns, int rate, int bits, int channels,
+                       const uint8_t *data, size_t len)
+{
+    QDict *msg;
+    g_autofree char *hex = NULL;
+
+    if (!domiot_bridge_active()) {
+        return;
+    }
+    hex = domiot_hex(data, len);
+    msg = domiot_bridge_event("i2s", t_ns);
+    qdict_put_int(msg, "port", port);
+    qdict_put_int(msg, "rate", rate);
+    qdict_put_int(msg, "bits", bits);
+    qdict_put_int(msg, "channels", channels);
+    qdict_put_str(msg, "data", hex);
+    domiot_bridge_send(the_bridge, msg);
+}
+
+void domiot_bridge_set_i2s_handler(void (*in)(int port, int rate, const int16_t *samples,
+                                              size_t n, Error **errp))
+{
+    i2s_handler = in;
+}
+
+static void domiot_i2s_in(QDict *in, Error **errp)
+{
+    int64_t port = qdict_get_try_int(in, "port", 0);
+    int64_t rate = qdict_get_try_int(in, "rate", 16000);
+    const char *hex = qdict_get_try_str(in, "data");
+    size_t n = hex ? strlen(hex) : 0;
+    g_autofree int16_t *samples = g_new0(int16_t, n / 4 + 1);
+
+    if (!i2s_handler) {
+        error_setg(errp, "this machine has no I2S for the bridge");
+        return;
+    }
+    if (!hex || n % 4) {
+        error_setg(errp, "i2s_in needs \"data\": 16-bit samples, 4 hex digits each");
+        return;
+    }
+    if (rate < 1000 || rate > 192000) {
+        error_setg(errp, "i2s_in: a rate of %" PRId64 " Hz?", rate);
+        return;
+    }
+    for (size_t i = 0; i < n / 4; i++) {
+        unsigned int lo, hi;
+
+        if (sscanf(hex + i * 4, "%2x%2x", &lo, &hi) != 2) {
+            error_setg(errp, "i2s_in: \"data\" is not hex");
+            return;
+        }
+        samples[i] = (int16_t)(lo | hi << 8);
+    }
+    i2s_handler(port, rate, samples, n / 4, errp);
 }
 
 /* --- Reading the machine's state -------------------------------------------- */
@@ -797,6 +860,8 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
         domiot_i2c_dev(in, &err);
     } else if (!strcmp(kind, "wire_dev")) {
         domiot_wire_dev(in, &err);
+    } else if (!strcmp(kind, "i2s_in")) {
+        domiot_i2s_in(in, &err);
     } else if (!strcmp(kind, "query")) {
         const char *what = qdict_get_try_str(in, "what");
 
@@ -871,7 +936,7 @@ static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
-        "uart",
+        "uart", "i2s",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();
