@@ -22,6 +22,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3I2SState, ESP32S3_I2S)
 typedef struct ESP32S3I2SDir {
     QEMUTimer *timer;
     bool running;
+    uint32_t moved, loud;           /* trace: descriptors and non-zero ones */
     int rate;
     int bits;
     int channels;

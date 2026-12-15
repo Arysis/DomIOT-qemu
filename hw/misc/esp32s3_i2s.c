@@ -165,6 +165,13 @@ static void i2s_tick(ESP32S3I2SState *s, bool tx)
             const int n = esp_gdma_stream_out(s->gdma, chan, buf, sizeof(buf));
 
             if (n > 0) {
+                d->moved++;
+                for (int i = 0; i < n; i++) {
+                    if (buf[i]) {
+                        d->loud++;
+                        break;
+                    }
+                }
                 if (!s->tx.out->len) {
                     s->tx.since = now;
                 }
@@ -231,8 +238,21 @@ static void i2s_start_stop(ESP32S3I2SState *s, bool tx, bool start)
     } else {
         timer_del(d->timer);
         if (getenv("DOMIOT_I2S_TRACE")) {
-            fprintf(stderr, "domiot i2s%u: %s stops\n", s->port, tx ? "tx" : "rx");
+            uint32_t chan = 99;
+            const int dir = tx ? ESP_GDMA_OUT_IDX : ESP_GDMA_IN_IDX;
+            const DmaIntState *st = NULL;
+
+            if (s->gdma && esp_gdma_find_periph(s->gdma, GDMA_I2S0 + s->port, dir, &chan)) {
+                st = &s->gdma->ch_conf[dir][chan].int_state;
+            }
+            fprintf(stderr, "domiot i2s%u: %s stops after %u descriptors (%u not silent), "
+                    "gdma ch%u raw 0x%x ena 0x%x conf0 0x%x conf1 0x%x\n",
+                    s->port, tx ? "tx" : "rx", d->moved, d->loud, chan,
+                    st ? st->raw : 0, st ? st->ena : 0,
+                    st ? s->gdma->ch_conf[dir][chan].conf0 : 0,
+                    st ? s->gdma->ch_conf[dir][chan].conf1 : 0);
         }
+        d->moved = d->loud = 0;
     }
 }
 
