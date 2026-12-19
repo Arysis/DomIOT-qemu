@@ -165,6 +165,23 @@ def main():
                 if msg.get("msg") == "spi":
                     return msg
 
+        # Output pins go to the bridge (a screen's CS and D/C), GPIO47 too
+        def pin_message():
+            while True:
+                msg = json.loads(bridge.readline())
+                if msg.get("msg") == "pin":
+                    return msg["gpio"], msg["level"]
+
+        q.writel(GPIO + 0x24, 1 << 5)            # ENABLE_W1TS: GPIO5 is an output, low
+        assert pin_message() == (5, 0)
+        q.writel(GPIO + 0x08, 1 << 5)            # OUT_W1TS: high
+        assert pin_message() == (5, 1)
+        q.writel(GPIO + 0x0C, 1 << 5)            # OUT_W1TC: low, the screen is selected
+        assert pin_message() == (5, 0)
+        q.writel(GPIO + 0x14, 1 << 15)           # OUT1_W1TS: GPIO47 high
+        q.writel(GPIO + 0x30, 1 << 15)           # ENABLE1_W1TS: then an output
+        assert pin_message() == (47, 1)
+
         # GPSPI2 from W0: command 0x2C (a screen's "write memory") and 4 bytes
         assert q.readl(SPI2 + 0xF0) != 0, "no GPSPI2 at 0x60024000"
         q.writel(SPI2 + DMA_INT_ENA, TRANS_DONE)
