@@ -7,6 +7,10 @@
  * once: SPI_USR clears and TRANS_DONE rises. Data in reads 0xFF (no device
  * answers yet): enough for screens and other parts that only listen.
  *
+ * The ESP32-S3's GPSPI2 has the same registers (soc/spi_reg.h of ESP-IDF 5.5),
+ * but for the LSB-first bit of CTRL: bit 25 there (wr-bit-order property), 26 on
+ * the C3.
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 or
  * (at your option) any later version.
@@ -16,6 +20,7 @@
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/ssi/esp32c3_gpspi.h"
 #include "hw/misc/domiot_bridge.h"
 
@@ -41,7 +46,6 @@
 #define USER_MISO        (1u << 28)
 #define USER_MOSI        (1u << 27)
 #define DMA_TX_ENA       (1u << 28)
-#define WR_BIT_ORDER     (1u << 26)
 #define INT_TRANS_DONE   (1u << 12)
 
 #define MAX_BYTES 32768
@@ -98,7 +102,7 @@ static void gpspi_transaction(Esp32C3GpspiState *s)
             memcpy(out + n, &s->regs[R_W0], bytes); /* little-endian words */
         }
         n += bytes;
-        if (s->regs[R_CTRL] & WR_BIT_ORDER) { /* LSB first on the wire */
+        if (s->regs[R_CTRL] & (1u << s->wr_bit_order)) { /* LSB first on the wire */
             for (size_t i = first; i < n; i++) {
                 out[i] = reverse8(out[i]);
             }
@@ -191,11 +195,17 @@ static void gpspi_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
 }
 
+static Property gpspi_properties[] = {
+    DEFINE_PROP_UINT32("wr-bit-order", Esp32C3GpspiState, wr_bit_order, 26),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void gpspi_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, gpspi_reset);
+    device_class_set_props(dc, gpspi_properties);
 }
 
 static const TypeInfo gpspi_info = {

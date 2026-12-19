@@ -23,6 +23,7 @@ struct Esp32C3GpspiState {
     uint32_t regs[ESP32C3_GPSPI_REGS / 4];
     ESPGdmaState *gdma;
     int bus;                    /* 2 for SPI2 */
+    uint32_t wr_bit_order;      /* CTRL's LSB-first bit: 26 (C3), 25 (S3) */
 };
 
 #endif
