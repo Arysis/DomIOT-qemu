@@ -54,6 +54,7 @@
 #include "hw/xtensa/esp32s3_clk.h"
 #include "hw/dma/esp32s3_gdma.h"
 #include "hw/misc/esp32s3_i2s.h"
+#include "hw/ssi/esp32c3_gpspi.h"
 #include "hw/misc/esp32s3_sha.h"
 #include "hw/misc/esp32s3_aes.h"
 #include "hw/misc/esp32s3_rsa.h"
@@ -140,6 +141,7 @@ typedef struct Esp32s3SocState {
     ESP32S3ClockState clock;
     ESP32S3GdmaState gdma;
     ESP32S3I2SState i2s[2];
+    Esp32C3GpspiState spi2;     /* domIOT: GPSPI2, master transmissions */
     ESP32S3ShaState sha;
     ESP32S3AesState aes;
     ESP32S3RsaState rsa;
@@ -648,6 +650,7 @@ static void esp32s3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
 
     object_initialize_child(OBJECT(ss), "gdma", &ss->gdma, TYPE_ESP32S3_GDMA);
+    object_initialize_child(OBJECT(ss), "spi2", &ss->spi2, TYPE_ESP32C3_GPSPI);
     for (int i = 0; i < ARRAY_SIZE(ss->i2s); i++) {
         g_autofree char *name = g_strdup_printf("i2s%d", i);
 
@@ -781,6 +784,9 @@ static void esp32s3_machine_init(MachineState *machine)
         sysbus_realize(SYS_BUS_DEVICE(&ss->gpio), &error_fatal);
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
+        /* domIOT: a pin's interrupt reaches the CPUs, as on the other machines */
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
     }
 
     /* domIOT: the paths the orchestrator drives, as on the C3 and the ESP32 */
@@ -816,6 +822,17 @@ static void esp32s3_machine_init(MachineState *machine)
         sysbus_realize(SYS_BUS_DEVICE(&ss->i2s[i]), &error_fatal);
         memory_region_add_subregion_overlap(sys_mem, i ? DR_REG_I2S1_BASE : DR_REG_I2S_BASE,
                                             sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->i2s[i]), 0), 1);
+    }
+
+    /* domIOT: GPSPI2 as a master that sends (screens), its bytes on the bridge */
+    {
+        ss->spi2.gdma = ESP_GDMA(&ss->gdma);
+        qdev_prop_set_uint32(DEVICE(&ss->spi2), "wr-bit-order", 25);
+        sysbus_realize(SYS_BUS_DEVICE(&ss->spi2), &error_fatal);
+        memory_region_add_subregion_overlap(sys_mem, DR_REG_SPI2_BASE,
+                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->spi2), 0), 1);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->spi2), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_SPI2_INTR_SOURCE));
     }
 
     /* SHA realization */
