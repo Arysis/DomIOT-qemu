@@ -52,6 +52,14 @@
  *                                           microphone; the machine sends "i2s"
  *                                           {"t","port","rate","bits","channels",
  *                                           "data"} for what the firmware played
+ *   uart_dev   {"uart","replies","delay_us","stream","period_ms"}
+ *                                           a device on a UART, answered from
+ *                                           a table: replies {"<hex the
+ *                                           firmware sent>": "<hex>"}, the
+ *                                           longest the sent bytes end with,
+ *                                           delay_us after (1000 by default);
+ *                                           stream (hex) every period_ms. A
+ *                                           new message replaces the device
  *   wire_dev   {"gpio","type",...}          a DS18B20 or DHT on a GPIO, played
  *                                           from the virtual clock (domiot_wire.c)
  *   query      {"id","what"}                clock | net_time | fired
@@ -469,6 +477,58 @@ static GBytes *domiot_unhex(const char *text, size_t max, Error **errp)
     return g_bytes_new_take(out, len / 2);
 }
 
+#define DOMIOT_UART_MAX_REPLY 1024
+
+/* "uart_dev" {"uart","replies","delay_us","stream","period_ms"}: see above */
+static void domiot_uart_dev(QDict *in, Error **errp)
+{
+    int64_t uart = qdict_get_try_int(in, "uart", -1);
+    QDict *replies = qdict_get_qdict(in, "replies");
+    const char *stream = qdict_get_try_str(in, "stream");
+    int64_t delay_us = qdict_get_try_int(in, "delay_us", 1000);
+    int64_t period_ms = qdict_get_try_int(in, "period_ms", 0);
+    GHashTable *table = NULL;
+    GBytes *stream_bytes = NULL;
+
+    if (delay_us < 0 || period_ms < 0) {
+        error_setg(errp, "uart_dev: delay_us and period_ms are 0 or more");
+        return;
+    }
+    if (replies) {
+        const QDictEntry *e;
+
+        table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                      (GDestroyNotify)g_bytes_unref);
+        for (e = qdict_first(replies); e; e = qdict_next(replies, e)) {
+            QString *v = qobject_to(QString, qdict_entry_value(e));
+            const char *key = qdict_entry_key(e);
+            GBytes *b;
+
+            if (!v || !*key || strlen(key) % 2) {
+                error_setg(errp, "uart_dev: replies map hex requests to hex replies");
+                g_hash_table_unref(table);
+                return;
+            }
+            b = domiot_unhex(qstring_get_str(v), DOMIOT_UART_MAX_REPLY, errp);
+            if (!b) {
+                g_hash_table_unref(table);
+                return;
+            }
+            g_hash_table_insert(table, g_ascii_strdown(key, -1), b);
+        }
+    }
+    if (stream && !(stream_bytes = domiot_unhex(stream, DOMIOT_UART_MAX_REPLY, errp))) {
+        if (table) {
+            g_hash_table_unref(table);
+        }
+        return;
+    }
+    if (!domiot_serial_set_dev(uart, table, delay_us * SCALE_US, stream_bytes,
+                               period_ms * SCALE_MS)) {
+        error_setg(errp, "this machine has no UART %" PRId64, uart);
+    }
+}
+
 static void domiot_i2c_clear(DomiotI2cDev *d)
 {
     if (d->replies) {
@@ -856,6 +916,8 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
         } else if (!domiot_serial_rx(uart, bytes, n / 2)) {
             error_setg(&err, "this machine has no UART %" PRId64, uart);
         }
+    } else if (!strcmp(kind, "uart_dev")) {
+        domiot_uart_dev(in, &err);
     } else if (!strcmp(kind, "i2c_dev")) {
         domiot_i2c_dev(in, &err);
     } else if (!strcmp(kind, "wire_dev")) {
@@ -936,7 +998,7 @@ static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
-        "uart", "i2s",
+        "uart", "i2s", "uart_dev",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();

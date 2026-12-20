@@ -32,11 +32,27 @@ typedef struct DomiotSerialLine {
 /* Raw bytes are sent this long (virtual time) after the first one waiting */
 #define DOMIOT_SERIAL_RAW_NS (5 * SCALE_MS)
 
+/* A device's bytes reach the receiver at most this many per millisecond */
+#define DOMIOT_SERIAL_DEV_STEP_NS SCALE_MS
+#define DOMIOT_SERIAL_DEV_BYTES 16
+#define DOMIOT_SERIAL_DEV_SEEN 512   /* hex digits of the last bytes sent */
+#define DOMIOT_SERIAL_DEV_OUT 4096
+
 typedef struct DomiotSerialPort {
     void (*receive)(void *opaque, const uint8_t *buf, int size);
+    int (*can_receive)(void *opaque);
     void *opaque;
     GByteArray *raw;
     int64_t raw_start_ns;
+    /* uart_dev: what the device answers, and what it streams */
+    GHashTable *replies;
+    int64_t delay_ns;
+    GString *seen;
+    GByteArray *out;
+    QEMUTimer *out_timer;
+    GBytes *stream;
+    int64_t period_ns;
+    QEMUTimer *stream_timer;
 } DomiotSerialPort;
 
 static bool events_on;
@@ -86,12 +102,138 @@ void domiot_serial_set_raw(uint32_t uarts)
 }
 
 void domiot_serial_register(int uart, void (*receive)(void *opaque, const uint8_t *buf,
-                                                      int size), void *opaque)
+                                                      int size),
+                            int (*can_receive)(void *opaque), void *opaque)
 {
     if (uart >= 0 && uart < DOMIOT_SERIAL_UARTS) {
         ports[uart].receive = receive;
+        ports[uart].can_receive = can_receive;
         ports[uart].opaque = opaque;
     }
+}
+
+/* The device's bytes waiting, into the receiver as fast as it takes them */
+static void domiot_serial_dev_out(void *opaque)
+{
+    DomiotSerialPort *p = opaque;
+    int n;
+
+    if (!p->out || !p->out->len || !p->receive) {
+        return;
+    }
+    n = MIN(p->out->len, DOMIOT_SERIAL_DEV_BYTES);
+    if (p->can_receive) {
+        n = MIN(n, p->can_receive(p->opaque));
+    }
+    if (n > 0) {
+        p->receive(p->opaque, p->out->data, n);
+        g_byte_array_remove_range(p->out, 0, n);
+    }
+    if (p->out->len) {
+        timer_mod_ns(p->out_timer,
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DOMIOT_SERIAL_DEV_STEP_NS);
+    }
+}
+
+static void domiot_serial_dev_send(DomiotSerialPort *p, const uint8_t *data, size_t len,
+                                   int64_t delay_ns)
+{
+    if (!len) {
+        return;
+    }
+    if (p->out->len + len > DOMIOT_SERIAL_DEV_OUT) {
+        return;   /* the firmware does not read: drop, like a real line */
+    }
+    g_byte_array_append(p->out, data, len);
+    if (!timer_pending(p->out_timer)) {
+        timer_mod_ns(p->out_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+    }
+}
+
+static void domiot_serial_dev_stream(void *opaque)
+{
+    DomiotSerialPort *p = opaque;
+    gsize len;
+    const uint8_t *data;
+
+    if (!p->stream || p->period_ns <= 0) {
+        return;
+    }
+    data = g_bytes_get_data(p->stream, &len);
+    domiot_serial_dev_send(p, data, len, 0);
+    timer_mod_ns(p->stream_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + p->period_ns);
+}
+
+/* A byte the firmware sent to a device: answer when a request ends with it */
+static void domiot_serial_dev_tx(DomiotSerialPort *p, uint8_t byte)
+{
+    static const char digits[] = "0123456789abcdef";
+    GHashTableIter it;
+    gpointer key, value;
+    GBytes *best = NULL;
+    size_t best_len = 0;
+
+    g_string_append_c(p->seen, digits[byte >> 4]);
+    g_string_append_c(p->seen, digits[byte & 15]);
+    if (p->seen->len > DOMIOT_SERIAL_DEV_SEEN) {
+        g_string_erase(p->seen, 0, p->seen->len - DOMIOT_SERIAL_DEV_SEEN);
+    }
+    g_hash_table_iter_init(&it, p->replies);
+    while (g_hash_table_iter_next(&it, &key, &value)) {
+        size_t len = strlen(key);
+
+        if (len > best_len && g_str_has_suffix(p->seen->str, key)) {
+            best = value;
+            best_len = len;
+        }
+    }
+    if (best) {
+        gsize len;
+        const uint8_t *data = g_bytes_get_data(best, &len);
+
+        g_string_truncate(p->seen, 0);
+        domiot_serial_dev_send(p, data, len, p->delay_ns);
+    }
+}
+
+bool domiot_serial_set_dev(int uart, GHashTable *replies, int64_t delay_ns,
+                           GBytes *stream, int64_t period_ns)
+{
+    DomiotSerialPort *p;
+
+    if (uart < 0 || uart >= DOMIOT_SERIAL_UARTS || !ports[uart].receive) {
+        if (replies) {
+            g_hash_table_unref(replies);
+        }
+        if (stream) {
+            g_bytes_unref(stream);
+        }
+        return false;
+    }
+    p = &ports[uart];
+    if (!p->seen) {
+        p->seen = g_string_new(NULL);
+        p->out = g_byte_array_new();
+        p->out_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, domiot_serial_dev_out, p);
+        p->stream_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, domiot_serial_dev_stream, p);
+    }
+    if (p->replies) {
+        g_hash_table_unref(p->replies);
+    }
+    p->replies = replies;
+    p->delay_ns = MAX(delay_ns, 0);
+    g_clear_pointer(&p->stream, g_bytes_unref);
+    p->stream = stream;
+    if (stream && period_ns > 0) {
+        /* A new period starts now; a stream only refreshed keeps its rhythm */
+        if (!timer_pending(p->stream_timer) || period_ns != p->period_ns) {
+            timer_mod_ns(p->stream_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
+    } else {
+        timer_del(p->stream_timer);
+    }
+    p->period_ns = period_ns;
+    return true;
 }
 
 bool domiot_serial_rx(int uart, const uint8_t *buf, int size)
@@ -149,7 +291,13 @@ void domiot_serial_tx(int uart, uint8_t byte)
 {
     DomiotSerialLine *l;
 
-    if (!events_on || uart < 0 || uart >= DOMIOT_SERIAL_UARTS) {
+    if (uart < 0 || uart >= DOMIOT_SERIAL_UARTS) {
+        return;
+    }
+    if (ports[uart].replies) {
+        domiot_serial_dev_tx(&ports[uart], byte);
+    }
+    if (!events_on) {
         return;
     }
     if (raw_uarts & BIT(uart)) {
