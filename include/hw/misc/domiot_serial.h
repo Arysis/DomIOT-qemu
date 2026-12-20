@@ -27,9 +27,24 @@ bool domiot_serial_events(void);
  */
 void domiot_serial_set_raw(uint32_t uarts);
 
-/* A UART registers how to feed it bytes from outside */
+/*
+ * A UART registers how to feed it bytes from outside; can_receive (may be
+ * NULL) says how many bytes its receiver takes now.
+ */
 void domiot_serial_register(int uart, void (*receive)(void *opaque, const uint8_t *buf,
-                                                      int size), void *opaque);
+                                                      int size),
+                            int (*can_receive)(void *opaque), void *opaque);
+
+/*
+ * A device on UART @uart (domIOT's "uart_dev"): @replies maps the hex of
+ * what the firmware sends to the bytes (GBytes) the device answers, @delay_ns
+ * after the request's last byte; the longest key the bytes sent so far end
+ * with wins, and the bytes sent are then forgotten. @stream is sent every
+ * @period_ns (a GPS's sentences). NULL tables and a 0 period: no device.
+ * Takes the table and the stream. False if this machine has no such UART.
+ */
+bool domiot_serial_set_dev(int uart, GHashTable *replies, int64_t delay_ns,
+                           GBytes *stream, int64_t period_ns);
 
 /* Bytes for UART @uart's receiver; false if this machine has no such UART */
 bool domiot_serial_rx(int uart, const uint8_t *buf, int size);
