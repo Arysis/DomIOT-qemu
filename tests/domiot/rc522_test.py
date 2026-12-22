@@ -122,6 +122,24 @@ def main():
         def read(reg):
             return xfer([0x80 | reg << 1, 0])[1]
 
+        def one(byte, miso=True):
+            """A byte in its own transaction, CS staying low (ESPHome's SPI)."""
+            q.writel(SPI2 + USER, USR_MOSI | (USR_MISO | DOUTDIN if miso else 0))
+            q.writel(SPI2 + MS_DLEN, 7)
+            q.writel(SPI2 + W0, byte)
+            q.writel(SPI2 + CMD, USR)
+            return q.readl(SPI2 + W0) & 0xFF
+
+        def read_fifo_like_esphome(n):
+            """ESPHome's rc522_spi: the address alone (write only), then the
+            address again for each byte but the last, then 0."""
+            address = 0x80 | FIFODataReg << 1
+            q.writel(GPIO + 0x0C, 1 << CS)
+            one(address, miso=False)
+            values = [one(address) for _ in range(n - 1)] + [one(0)]
+            q.writel(GPIO + 0x08, 1 << CS)
+            return bytes(values)
+
         def write(reg, *values):
             xfer([reg << 1, *values])
 
@@ -171,6 +189,16 @@ def main():
         assert transceive(halt + [c & 0xFF, c >> 8]) is None
         assert transceive([0x26], bits=7) is None, "a halted card answered REQA"
         assert transceive([0x52], bits=7) == bytes([0x04, 0x00]), "WUPA"
+
+        # ESPHome's way: one byte a transaction, and the address alone write only
+        write(CommandReg, IDLE)
+        write(FIFOLevelReg, 0x80)
+        write(FIFODataReg, 0x93, 0x20)
+        write(CommandReg, TRANSCEIVE)
+        write(BitFramingReg, 0x80)
+        assert read(FIFOLevelReg) == 5
+        got = read_fifo_like_esphome(5)
+        assert got[:4] == bytes.fromhex("deadbeef"), got.hex()
 
         assert send("spi_dev", type="mfrc", cs=CS, uid="")["error"].startswith("spi_dev")
         print("OK: RC522 registers, REQA/anticollision/SELECT/HLTA/WUPA, CalcCRC", flush=True)

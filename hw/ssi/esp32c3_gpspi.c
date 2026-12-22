@@ -70,7 +70,7 @@ static void gpspi_transaction(Esp32C3GpspiState *s)
 {
     uint32_t user = s->regs[R_USER];
     g_autofree uint8_t *out = g_malloc(MAX_BYTES + 8);
-    size_t n = 0;
+    size_t n = 0, data_at;
 
     if (user & USER_COMMAND) {
         int bits = ((s->regs[R_USER2] >> 28) & 0xF) + 1;
@@ -88,6 +88,7 @@ static void gpspi_transaction(Esp32C3GpspiState *s)
             out[n++] = (value >> (8 * i)) & 0xFF;
         }
     }
+    data_at = n;
     if (user & USER_MOSI) {
         size_t bytes = ((s->regs[R_MS_DLEN] & 0x3FFFF) + 1 + 7) / 8;
         size_t first = n;
@@ -111,29 +112,44 @@ static void gpspi_transaction(Esp32C3GpspiState *s)
             }
         }
     }
-    if (user & USER_MISO) {
+    /*
+     * A device that answers (an RC522) hears every byte on the wire: the
+     * command and address phases, then the data, which it answers at the same
+     * time in full duplex (USER bit 0) or after it in half duplex.
+     */
+    {
+        bool full = user & 1;
+        size_t sent = n - data_at;
+        size_t in = (user & USER_MISO) ? ((s->regs[R_MS_DLEN] & 0x3FFFF) + 1 + 7) / 8 : 0;
         bool dma = s->regs[R_DMA_CONF] & DMA_RX_ENA;
-        size_t bytes = ((s->regs[R_MS_DLEN] & 0x3FFFF) + 1 + 7) / 8;
-        g_autofree uint8_t *mosi = g_malloc0(MAX_BYTES);
-        g_autofree uint8_t *miso = g_malloc(MAX_BYTES);
-        size_t first = (user & USER_MOSI) ? n - MIN(n, bytes) : 0;
-        uint32_t chan;
+        g_autofree uint8_t *mosi = g_malloc0(MAX_BYTES + 8);
+        g_autofree uint8_t *miso = g_malloc(MAX_BYTES + 8);
+        bool answered;
 
-        bytes = MIN(bytes, dma ? MAX_BYTES : 64);
-        if (user & USER_MOSI) {
-            memcpy(mosi, out + first, MIN(bytes, n - first));
-        }
-        /* A device answers (an RC522); else the line idles high */
-        if (!domiot_spi_dev_xfer(mosi, miso, bytes)) {
-            memset(miso, 0xFF, bytes);
-        }
-        if (dma) {
-            if (!s->gdma || !esp_gdma_get_channel_periph(s->gdma, GDMA_SPI2, ESP_GDMA_IN_IDX, &chan)
-                || !esp_gdma_write_channel(s->gdma, chan, miso, bytes)) {
-                qemu_log_mask(LOG_GUEST_ERROR, "esp32c3.gpspi: no DMA buffer to receive\n");
-            }
+        in = MIN(in, dma ? MAX_BYTES : 64);
+        if (full) {
+            answered = domiot_spi_dev_xfer(out, miso, data_at);
+            memcpy(mosi, out + data_at, sent);
+            answered = domiot_spi_dev_xfer(mosi, miso, MAX(sent, in)) && answered;
         } else {
-            memcpy(&s->regs[R_W0], miso, bytes);
+            answered = domiot_spi_dev_xfer(out, miso, n);
+            answered = domiot_spi_dev_xfer(mosi, miso, in) && answered;
+        }
+        if (user & USER_MISO) {
+            uint32_t chan;
+
+            if (!answered) {
+                memset(miso, 0xFF, in);     /* no device: the line idles high */
+            }
+            if (dma) {
+                if (!s->gdma
+                    || !esp_gdma_get_channel_periph(s->gdma, GDMA_SPI2, ESP_GDMA_IN_IDX, &chan)
+                    || !esp_gdma_write_channel(s->gdma, chan, miso, in)) {
+                    qemu_log_mask(LOG_GUEST_ERROR, "esp32c3.gpspi: no DMA buffer to receive\n");
+                }
+            } else {
+                memcpy(&s->regs[R_W0], miso, in);
+            }
         }
     }
     if (n) {
