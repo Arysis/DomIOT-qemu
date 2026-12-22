@@ -60,6 +60,9 @@
  *                                           delay_us after (1000 by default);
  *                                           stream (hex) every period_ms. A
  *                                           new message replaces the device
+ *   spi_dev    {"type","cs","uid"}           an RC522 RFID reader whose chip
+ *                                           select is GPIO cs, with a card of
+ *                                           that UID (hex) or none (domiot_spi_dev.c)
  *   wire_dev   {"gpio","type",...}          a DS18B20 or DHT on a GPIO, played
  *                                           from the virtual clock (domiot_wire.c)
  *   query      {"id","what"}                clock | net_time | fired
@@ -114,6 +117,7 @@
 #include "hw/misc/domiot_bridge.h"
 #include "hw/misc/domiot_serial.h"
 #include "hw/misc/domiot_wire.h"
+#include "hw/misc/domiot_spi_dev.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(DomiotBridge, DOMIOT_BRIDGE)
 
@@ -238,6 +242,7 @@ void domiot_bridge_pin(int gpio, int level)
         return;
     }
     b->pins[gpio] = level;
+    domiot_spi_dev_pin(gpio, level);
     msg = domiot_bridge_event("pin", domiot_bridge_now());
     qdict_put_int(msg, "gpio", gpio);
     qdict_put_int(msg, "level", level);
@@ -916,6 +921,8 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
         } else if (!domiot_serial_rx(uart, bytes, n / 2)) {
             error_setg(&err, "this machine has no UART %" PRId64, uart);
         }
+    } else if (!strcmp(kind, "spi_dev")) {
+        domiot_spi_dev_msg(in, &err);
     } else if (!strcmp(kind, "uart_dev")) {
         domiot_uart_dev(in, &err);
     } else if (!strcmp(kind, "i2c_dev")) {
@@ -998,7 +1005,7 @@ static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
-        "uart", "i2s", "uart_dev",
+        "uart", "i2s", "uart_dev", "spi_dev",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();

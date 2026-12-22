@@ -4,8 +4,9 @@
  * A transaction starts when the firmware sets SPI_USR. The model takes its
  * phases (command, address, data out), the data from W0-W15 or from the GDMA
  * channel tied to SPI2, sends the bytes to the domIOT bridge ("spi") and ends at
- * once: SPI_USR clears and TRANS_DONE rises. Data in reads 0xFF (no device
- * answers yet): enough for screens and other parts that only listen.
+ * once: SPI_USR clears and TRANS_DONE rises. Data in comes from a device that
+ * answers (domiot_spi_dev.c: an RC522 whose chip select is low), to W0-W15 or
+ * to the GDMA; else it reads 0xFF, which screens and other listeners ignore.
  *
  * The ESP32-S3's GPSPI2 has the same registers (soc/spi_reg.h of ESP-IDF 5.5),
  * but for the LSB-first bit of CTRL: bit 25 there (wr-bit-order property), 26 on
@@ -23,6 +24,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/ssi/esp32c3_gpspi.h"
 #include "hw/misc/domiot_bridge.h"
+#include "hw/misc/domiot_spi_dev.h"
 
 #define R_CMD        (0x00 / 4)
 #define R_ADDR       (0x04 / 4)
@@ -46,6 +48,7 @@
 #define USER_MISO        (1u << 28)
 #define USER_MOSI        (1u << 27)
 #define DMA_TX_ENA       (1u << 28)
+#define DMA_RX_ENA       (1u << 27)
 #define INT_TRANS_DONE   (1u << 12)
 
 #define MAX_BYTES 32768
@@ -108,10 +111,29 @@ static void gpspi_transaction(Esp32C3GpspiState *s)
             }
         }
     }
-    if ((user & USER_MISO) && !(s->regs[R_DMA_CONF] & (1u << 27))) {
-        size_t bytes = MIN(((s->regs[R_MS_DLEN] & 0x3FFFF) + 1 + 7) / 8, 64);
-        if (!(user & USER_MOSI) || (user & 1)) {
-            memset(&s->regs[R_W0], 0xFF, bytes);
+    if (user & USER_MISO) {
+        bool dma = s->regs[R_DMA_CONF] & DMA_RX_ENA;
+        size_t bytes = ((s->regs[R_MS_DLEN] & 0x3FFFF) + 1 + 7) / 8;
+        g_autofree uint8_t *mosi = g_malloc0(MAX_BYTES);
+        g_autofree uint8_t *miso = g_malloc(MAX_BYTES);
+        size_t first = (user & USER_MOSI) ? n - MIN(n, bytes) : 0;
+        uint32_t chan;
+
+        bytes = MIN(bytes, dma ? MAX_BYTES : 64);
+        if (user & USER_MOSI) {
+            memcpy(mosi, out + first, MIN(bytes, n - first));
+        }
+        /* A device answers (an RC522); else the line idles high */
+        if (!domiot_spi_dev_xfer(mosi, miso, bytes)) {
+            memset(miso, 0xFF, bytes);
+        }
+        if (dma) {
+            if (!s->gdma || !esp_gdma_get_channel_periph(s->gdma, GDMA_SPI2, ESP_GDMA_IN_IDX, &chan)
+                || !esp_gdma_write_channel(s->gdma, chan, miso, bytes)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "esp32c3.gpspi: no DMA buffer to receive\n");
+            }
+        } else {
+            memcpy(&s->regs[R_W0], miso, bytes);
         }
     }
     if (n) {

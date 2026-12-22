@@ -131,6 +131,7 @@ jobs:
           python3 tests/domiot/s3_i2s_test.py build/qemu-system-xtensa
           python3 tests/domiot/s3_gpio_test.py build/qemu-system-xtensa
           python3 tests/domiot/uart_dev_test.py build/qemu-system-xtensa
+          python3 tests/domiot/rc522_test.py build/qemu-system-xtensa
         env:
           DOMIOT_QEMU_ARGS: -L pc-bios
 
