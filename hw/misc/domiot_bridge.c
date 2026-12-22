@@ -60,6 +60,9 @@
  *                                           delay_us after (1000 by default);
  *                                           stream (hex) every period_ms. A
  *                                           new message replaces the device
+ *   rmt_in     {"gpio","pulses":[ns,...]}   pulses (positive high, negative
+ *                                           low) for the RMT receive channel
+ *                                           on that GPIO (esp32c3_rmt.c)
  *   spi_dev    {"type","cs","uid"}           an RC522 RFID reader whose chip
  *                                           select is GPIO cs, with a card of
  *                                           that UID (hex) or none (domiot_spi_dev.c)
@@ -340,6 +343,13 @@ void domiot_bridge_radio(bool on)
     }
     b->radio_on = on;
     domiot_bridge_power(b);
+}
+
+static bool (*rmt_in_handler)(int gpio, const int64_t *pulses, size_t n);
+
+void domiot_bridge_set_rmt_in_handler(bool (*in)(int gpio, const int64_t *pulses, size_t n))
+{
+    rmt_in_handler = in;
 }
 
 void domiot_bridge_set_adc_handler(void (*set)(int channel, int raw), int channels)
@@ -921,6 +931,32 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
         } else if (!domiot_serial_rx(uart, bytes, n / 2)) {
             error_setg(&err, "this machine has no UART %" PRId64, uart);
         }
+    } else if (!strcmp(kind, "rmt_in")) {
+        int64_t gpio = qdict_get_try_int(in, "gpio", -1);
+        QList *list = qdict_get_qlist(in, "pulses");
+        g_autofree int64_t *pulses = NULL;
+        size_t n = 0;
+        const QListEntry *e;
+        bool ok = list != NULL;
+
+        pulses = g_new0(int64_t, list ? qlist_size(list) : 1);
+        for (e = list ? qlist_first(list) : NULL; e && ok; e = qlist_next(e)) {
+            QNum *v = qobject_to(QNum, qlist_entry_obj(e));
+            int64_t x;
+
+            ok = v && qnum_get_try_int(v, &x) && x != 0;
+            if (ok) {
+                pulses[n++] = x;
+            }
+        }
+        if (!ok) {
+            error_setg(&err, "rmt_in needs \"pulses\": durations in ns, positive high, "
+                       "negative low");
+        } else if (!rmt_in_handler) {
+            error_setg(&err, "this machine's RMT has no receive channels");
+        } else if (!rmt_in_handler(gpio, pulses, n)) {
+            error_setg(&err, "no RMT receive channel listens to GPIO%" PRId64, gpio);
+        }
     } else if (!strcmp(kind, "spi_dev")) {
         domiot_spi_dev_msg(in, &err);
     } else if (!strcmp(kind, "uart_dev")) {
@@ -1005,7 +1041,7 @@ static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
-        "uart", "i2s", "uart_dev", "spi_dev",
+        "uart", "i2s", "uart_dev", "spi_dev", "rmt_in",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();

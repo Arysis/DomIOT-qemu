@@ -409,7 +409,7 @@ static void domiot_ledc_changed(int channel)
     domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
 }
 
-#define ESP32C3_RMT_SIG_OUT0_IDX 51  /* gpio_sig_map.h */
+#define ESP32C3_RMT_SIG_OUT0_IDX 51  /* gpio_sig_map.h; RMT_SIG_IN0_IDX too */
 
 /* The pins an RMT channel drives */
 static uint64_t domiot_rmt_gpios(int channel)
@@ -423,6 +423,27 @@ static uint64_t domiot_rmt_gpios(int channel)
         }
     }
     return gpios;
+}
+
+/* The GPIO the RMT's receive channel r listens to through the GPIO matrix */
+static int domiot_rmt_rx_gpio(int r, bool *inverted)
+{
+    uint32_t sel;
+
+    if (!global_s) {
+        return -1;
+    }
+    sel = global_s->gpio.parent.gpio_in_sel[ESP32C3_RMT_SIG_OUT0_IDX + r];
+    if (!(sel & (1u << 6))) {
+        return -1;              /* not routed through the matrix */
+    }
+    *inverted = sel & (1u << 5);
+    return sel & 0x1f;
+}
+
+static bool domiot_rmt_in(int gpio, const int64_t *pulses, size_t n)
+{
+    return global_s && esp32c3_rmt_input(&global_s->rmt, gpio, pulses, n);
 }
 
 static void
@@ -1177,6 +1198,8 @@ static void esp32c3_machine_init(MachineState *machine)
     /* RMT realization (domIOT: the transmit channels, for the bridge) */
     {
         ms->rmt.gpios = domiot_rmt_gpios;
+        ms->rmt.rx_gpio = domiot_rmt_rx_gpio;
+        domiot_bridge_set_rmt_in_handler(domiot_rmt_in);
         sysbus_realize(SYS_BUS_DEVICE(&ms->rmt), &error_fatal);
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rmt), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE, mr, 0);

@@ -41,6 +41,8 @@ void domiot_bridge_cpu(bool running);
 void domiot_bridge_radio(bool on);
 
 /* The machine's way to set an ADC channel (raw counts), for "adc_in" */
+/* Pulses for the receiver on a GPIO (ns; positive high, negative low) */
+void domiot_bridge_set_rmt_in_handler(bool (*in)(int gpio, const int64_t *pulses, size_t n));
 void domiot_bridge_set_adc_handler(void (*set)(int channel, int raw), int channels);
 
 /*
