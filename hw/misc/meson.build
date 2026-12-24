@@ -159,7 +159,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
 
 # domIOT: stop the machine at an exact virtual time
 system_ss.add(files('domiot_timegate.c', 'domiot_serial.c', 'domiot_bridge.c', 'domiot_wire.c',
-                         'domiot_spi_dev.c'))
+                         'domiot_spi_dev.c', 'domiot_rmt.c', 'domiot_mcpwm.c'))
 
 system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
   'esp32c3_cache.c',
@@ -179,8 +179,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files(
   'esp32_phya.c',
   'esp32_fe.c',
   'esp32c3_pwrmng.c',
-  'esp32c3_ledc.c',
-  'esp32c3_rmt.c'
+  'esp32c3_ledc.c'
 ))
 
 system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
@@ -194,7 +193,9 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
   'esp32s3_pms.c',
   'esp_hmac.c',
   'esp32s3_hmac.c',
-  'esp32s3_i2s.c'
+  'esp32s3_i2s.c',
+  'esp32s3_sens.c',
+  'esp32c3_ledc.c'
 ))
 
 if gcrypt.found()

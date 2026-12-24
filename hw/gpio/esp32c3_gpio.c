@@ -20,20 +20,6 @@
 #include "hw/gpio/esp32c3_gpio.h"
 #include "hw/misc/domiot_wire.h"
 
-/* The lines with a timed part (domiot_wire.c): the firmware pulls one low while
- * it drives it and writes 0; their GPIO_IN bit is the line's level */
-static void domiot_wire_update(Esp32GpioState *s)
-{
-    uint32_t pins = domiot_wire_pins();
-
-    for (int i = 0; pins && i < 32; i++) {
-        if (pins & (1u << i)) {
-            domiot_wire_master(i, (s->gpio_enable & (1u << i)) && !(s->gpio_out & (1u << i)));
-        }
-    }
-}
-
-
 static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
 {
    Esp32GpioState *s = ESP32_GPIO(opaque);
@@ -50,15 +36,7 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
             break;
         case 0x3C: //GPIO_IN_REG
             qemu_set_irq(s->gpios_sync[0], -1); //request sync
-            r = s->gpio_in;
-            {
-                uint32_t pins = domiot_wire_pins();
-                for (int i = 0; pins && i < 32; i++) {
-                    if (pins & (1u << i)) {
-                        r = domiot_wire_level(i) ? r | (1u << i) : r & ~(1u << i);
-                    }
-                }
-            }
+            r = domiot_wire_read(s->gpio_in);
             break;
         case 0x44: //GPIO_STATUS_REG
             r = s->gpio_status;
@@ -169,7 +147,7 @@ static void esp32c3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
         }
     }
     if ((s->gpio_out != oldvalue) || (s->gpio_enable != oldenable)) {
-        domiot_wire_update(s);
+        domiot_wire_drive(s->gpio_enable, s->gpio_out);
     }
     if (s->gpio_enable != oldenable) {
         uint32_t diff =(s->gpio_enable ^ oldenable);

@@ -3,13 +3,12 @@
 #include "hw/hw.h"
 #include "hw/sysbus.h"
 #include "hw/registerfields.h"
-#include "hw/misc/esp32c3_reg.h"
 #include "hw/misc/led.h"
 
 #define TYPE_ESP32C3_LEDC "misc.esp32c3.ledc"
 #define ESP32C3_LEDC(obj) OBJECT_CHECK(Esp32C3LEDCState, (obj), TYPE_ESP32C3_LEDC)
 #define ESP32C3_LEDC_TIMER_CNT 4
-#define ESP32C3_LEDC_CHANNEL_CNT 6
+#define ESP32C3_LEDC_CHANNEL_CNT 8     /* 6 on the ESP32-C3, 8 on the ESP32-S3 */
 
 typedef struct Esp32C3LEDCState {
     SysBusDevice parent_object;
@@ -44,6 +43,8 @@ LEDC_REG_GROUP(LEDC_CH2, 0x028)
 LEDC_REG_GROUP(LEDC_CH3, 0x03C)
 LEDC_REG_GROUP(LEDC_CH4, 0x050)
 LEDC_REG_GROUP(LEDC_CH5, 0x064)
+LEDC_REG_GROUP(LEDC_CH6, 0x078)   /* ESP32-S3 */
+LEDC_REG_GROUP(LEDC_CH7, 0x08C)
 
 LEDC_TIMER_REG_GROUP(LEDC_TIMER0, 0x0A0)
 LEDC_TIMER_REG_GROUP(LEDC_TIMER1, 0x0A8)

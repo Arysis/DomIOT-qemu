@@ -97,6 +97,7 @@ jobs:
           python3 tests/domiot/bridge_test.py build/qemu-system-riscv32
           python3 tests/domiot/rmt_rx_test.py build/qemu-system-riscv32
           python3 tests/domiot/ledc_test.py build/qemu-system-riscv32
+          python3 tests/domiot/chips_test.py build/qemu-system-riscv32 esp32c3
         env:
           DOMIOT_QEMU_ARGS: -L pc-bios
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -134,6 +135,8 @@ jobs:
           python3 tests/domiot/s3_gpio_test.py build/qemu-system-xtensa
           python3 tests/domiot/uart_dev_test.py build/qemu-system-xtensa
           python3 tests/domiot/rc522_test.py build/qemu-system-xtensa
+          python3 tests/domiot/chips_test.py build/qemu-system-xtensa esp32s3 esp32
+          python3 tests/domiot/two_cores_test.py build/qemu-system-xtensa esp32s3 esp32
         env:
           DOMIOT_QEMU_ARGS: -L pc-bios
 

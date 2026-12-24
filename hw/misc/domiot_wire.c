@@ -20,10 +20,13 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
+#include "sysemu/cpu-timers.h"
 #include "hw/misc/domiot_wire.h"
 
 #define US 1000LL
 #define WIRE_DEVS 16
+#define WIRE_BUSY (6000 * US)    /* after an edge: a DHT's whole answer is 5 ms */
+#define WIRE_GPIOS 49    /* GPIO0 to 48, the ESP32-S3's */
 
 typedef enum { WIRE_DS18B20, WIRE_DHT } WireKind;
 
@@ -63,21 +66,21 @@ typedef struct {
 } WireDev;
 
 static WireDev devs[WIRE_DEVS];
-static int64_t fell[32];   /* when the firmware pulled each line low */
-static bool low_now[32];
+static int64_t fell[WIRE_GPIOS];   /* when the firmware pulled each line low */
+static bool low_now[WIRE_GPIOS];
 
 static int64_t now_ns(void)
 {
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
-uint32_t domiot_wire_pins(void)
+uint64_t domiot_wire_pins(void)
 {
-    uint32_t mask = 0;
+    uint64_t mask = 0;
 
     for (int i = 0; i < WIRE_DEVS; i++) {
         if (devs[i].used) {
-            mask |= 1u << devs[i].gpio;
+            mask |= 1ull << devs[i].gpio;
         }
     }
     return mask;
@@ -302,7 +305,7 @@ void domiot_wire_master(int gpio, bool low)
 {
     int64_t t = now_ns();
 
-    if (gpio < 0 || gpio >= 32 || low_now[gpio] == low) {
+    if (gpio < 0 || gpio >= WIRE_GPIOS || low_now[gpio] == low) {
         return;
     }
     low_now[gpio] = low;
@@ -314,6 +317,7 @@ void domiot_wire_master(int gpio, bool low)
         if (!d->used || d->gpio != gpio) {
             continue;
         }
+        icount_short_turns(t + WIRE_BUSY);
         if (d->kind == WIRE_DHT) {
             if (!low && t - fell[gpio] >= 500 * US) { /* the start signal */
                 d->answer_at = t;
@@ -358,6 +362,29 @@ bool domiot_wire_level(int gpio)
     return level;
 }
 
+void domiot_wire_drive(uint64_t enable, uint64_t out)
+{
+    uint64_t pins = domiot_wire_pins();
+
+    for (int i = 0; pins && i < WIRE_GPIOS; i++) {
+        if (pins & (1ull << i)) {
+            domiot_wire_master(i, (enable & ~out) & (1ull << i));
+        }
+    }
+}
+
+uint64_t domiot_wire_read(uint64_t in)
+{
+    uint64_t pins = domiot_wire_pins();
+
+    for (int i = 0; pins && i < WIRE_GPIOS; i++) {
+        if (pins & (1ull << i)) {
+            in = domiot_wire_level(i) ? in | (1ull << i) : in & ~(1ull << i);
+        }
+    }
+    return in;
+}
+
 static bool hex_bytes(const char *hex, uint8_t *out, size_t len)
 {
     if (!hex || strlen(hex) != len * 2) {
@@ -381,8 +408,8 @@ void domiot_wire_dev(QDict *msg, Error **errp)
     uint8_t rom[8] = { 0 };
     bool ds = kind && !strcmp(kind, "ds18b20");
 
-    if (gpio < 0 || gpio >= 32) {
-        error_setg(errp, "wire_dev: a gpio 0 to 31");
+    if (gpio < 0 || gpio >= WIRE_GPIOS) {
+        error_setg(errp, "wire_dev: a gpio 0 to %d", WIRE_GPIOS - 1);
         return;
     }
     if (!kind || (!ds && strcmp(kind, "dht"))) {

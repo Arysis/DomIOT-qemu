@@ -19,6 +19,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/gpio/esp32s3_gpio.h"
 #include "hw/misc/domiot_bridge.h"
+#include "hw/misc/domiot_wire.h"
 
 /* domIOT: the ESP32-S3's own register map (soc/gpio_reg.h of ESP-IDF 5.5). The
  * parent model is the classic ESP32's, whose pin, matrix and interrupt
@@ -48,11 +49,11 @@ static uint64_t esp32s3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
         break;
     case 0x3C: /* GPIO_IN_REG */
         qemu_set_irq(s->gpios_sync[0], -1);
-        r = s->gpio_in;
+        r = (uint32_t)domiot_wire_read(s->gpio_in);
         break;
     case 0x40: /* GPIO_IN1_REG */
         qemu_set_irq(s->gpios_sync[0], -1);
-        r = s->gpio_in1;
+        r = domiot_wire_read((uint64_t)s->gpio_in1 << 32) >> 32;
         break;
     case 0x44: /* GPIO_STATUS_REG */
         r = s->gpio_status | s->gpio_acpu_int;
@@ -159,6 +160,9 @@ static void esp32s3_gpio_write(void *opaque, hwaddr addr, uint64_t value,
     uint64_t oldout = oldvalue | ((uint64_t)oldvalue1 << 32);
     uint64_t olden = oldenable | ((uint64_t)oldenable1 << 32);
     uint64_t diff = (out ^ oldout) | (en ^ olden);
+    if (diff) {
+        domiot_wire_drive(en, out);
+    }
     /* domIOT: every output pin that changes goes to the bridge (CS and D/C of a
      * screen, LEDs...), GPIO34-48 included */
     for (int i = 0; diff && i < 49; i++) {

@@ -21,6 +21,8 @@
 #include "hw/ssi/esp32_spi.h"
 #include "hw/misc/esp32_flash_enc.h"
 #include "exec/address-spaces.h"
+#include "hw/misc/domiot_bridge.h"
+#include "hw/misc/domiot_spi_dev.h"
 
 
 enum {
@@ -170,9 +172,11 @@ static void esp32_spi_write(void *opaque, hwaddr addr,
         break;
     case A_SPI_DMA_OUT_LINK:
         s->outlink_reg = value;
+        s->dma_out = value & R_SPI_DMA_OUT_LINK_START_MASK;
         break;
     case A_SPI_DMA_IN_LINK:
         s->inlink_reg = value;
+        s->dma_in = value & R_SPI_DMA_IN_LINK_START_MASK;
         break;
     case A_SPI_DMA_CONF:
         s->dmaconfig_reg = value;
@@ -253,8 +257,126 @@ static void maybe_encrypt_data(Esp32SpiState *s)
     }
 }
 
+/* domIOT: copy @n bytes from or to the buffers of a DMA list; the count copied */
+static size_t esp32_spi_domiot_dma(uint32_t link, uint8_t *data, size_t n, bool to_guest)
+{
+    hwaddr desc = 0x3ff00000 | (link & R_SPI_DMA_OUT_LINK_ADDR_MASK);
+    size_t done = 0;
+
+    while (done < n && desc) {
+        uint32_t v[3];
+        size_t len;
+
+        address_space_read(&address_space_memory, desc, MEMTXATTRS_UNSPECIFIED, v, sizeof(v));
+        /* to send, the bytes in the buffer (length); to receive, its size */
+        len = to_guest ? v[0] & 0xfff : (v[0] >> 12) & 0xfff;
+        len = MIN(len, n - done);
+        if (!len) {
+            break;
+        }
+        address_space_rw(&address_space_memory, v[1], MEMTXATTRS_UNSPECIFIED, data + done, len,
+                         to_guest);
+        done += len;
+        desc = v[2];
+    }
+    return done;
+}
+
+static uint8_t esp32_spi_reverse8(uint8_t b)
+{
+    return revbit32(b) >> 24;
+}
+
+#define DOMIOT_SPI_MAX_BYTES (1 << 21)      /* MOSI_DLEN holds 24 bits */
+#define SPI_USER_DOUTDIN (1u << 0)          /* full duplex */
+#define SPI_CTRL_WR_BIT_ORDER (1u << 26)    /* LSB first */
+
+/*
+ * domIOT: a transaction of HSPI or VSPI for the bridge, as on the ESP32-C3
+ * (esp32c3_gpspi.c). Its bytes (command, address, data out) go to domIOT in one
+ * message; what comes in is the answer of a device whose chip select is low (an
+ * RC522), else 0xFF.
+ */
+static void esp32_spi_domiot_transaction(Esp32SpiState *s)
+{
+    uint32_t user = s->user_reg;
+    size_t out_n = FIELD_EX32(user, SPI_USER, MOSI) ? (s->mosi_dlen_reg & 0xffffff) / 8 + 1 : 0;
+    size_t in_n = FIELD_EX32(user, SPI_USER, MISO) ? (s->miso_dlen_reg & 0xffffff) / 8 + 1 : 0;
+    bool full = user & SPI_USER_DOUTDIN;
+    g_autofree uint8_t *out = NULL;
+    g_autofree uint8_t *mosi = NULL;
+    g_autofree uint8_t *miso = NULL;
+    size_t n = 0, data_at;
+    bool answered;
+
+    out_n = MIN(out_n, s->dma_out ? DOMIOT_SPI_MAX_BYTES : sizeof(s->data_reg));
+    in_n = MIN(in_n, s->dma_in ? DOMIOT_SPI_MAX_BYTES : sizeof(s->data_reg));
+    out = g_malloc0(out_n + 8);
+    mosi = g_malloc0(MAX(out_n, in_n) + 8);
+    miso = g_malloc0(MAX(out_n, in_n) + 8);
+
+    if (FIELD_EX32(user, SPI_USER, COMMAND)) {
+        uint32_t value = FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_VALUE);
+        int bytes = FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_BITLEN) / 8 + 1;
+
+        for (int i = 0; i < bytes; i++) {       /* from its low byte */
+            out[n++] = value >> (8 * i);
+        }
+    }
+    if (FIELD_EX32(user, SPI_USER, ADDR)) {
+        int bytes = MIN(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN) / 8 + 1, 4);
+
+        for (int i = 0; i < bytes; i++) {       /* from the register's top byte */
+            out[n++] = s->addr_reg >> (24 - 8 * i);
+        }
+    }
+    data_at = n;
+    if (out_n) {
+        if (s->dma_out) {
+            esp32_spi_domiot_dma(s->outlink_reg, out + n, out_n, false);
+        } else {
+            memcpy(out + n, s->data_reg, out_n);
+        }
+        if (s->ctrl_reg & SPI_CTRL_WR_BIT_ORDER) {
+            for (size_t i = 0; i < out_n; i++) {
+                out[n + i] = esp32_spi_reverse8(out[n + i]);
+            }
+        }
+        n += out_n;
+    }
+    if (full) {
+        answered = domiot_spi_dev_xfer(out, miso, data_at);
+        memcpy(mosi, out + data_at, out_n);
+        answered = domiot_spi_dev_xfer(mosi, miso, MAX(out_n, in_n)) && answered;
+    } else {
+        g_autofree uint8_t *ignored = g_malloc(n + 1);
+
+        answered = domiot_spi_dev_xfer(out, ignored, n);
+        answered = domiot_spi_dev_xfer(mosi, miso, in_n) && answered;
+    }
+    if (in_n) {
+        if (!answered) {
+            memset(miso, 0xff, in_n);           /* no device: the line idles high */
+        }
+        if (s->dma_in) {
+            esp32_spi_domiot_dma(s->inlink_reg, miso, in_n, true);
+        } else {
+            memcpy(s->data_reg, miso, in_n);
+        }
+    }
+    s->dma_out = s->dma_in = false;
+    if (n) {
+        domiot_bridge_spi(s->domiot_bus, out, n);
+    }
+}
+
 static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
 {
+    if (s->domiot_bus && cmd_reg == R_SPI_CMD_USR_MASK) {
+        esp32_spi_domiot_transaction(s);
+        esp32_spi_timer_cb(s);
+        return;
+    }
     Esp32SpiTransaction t = {
         .cmd_bytes = 1
     };

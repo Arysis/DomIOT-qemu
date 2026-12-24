@@ -12,6 +12,11 @@ static uint64_t esp32_ledc_read(void *opaque, hwaddr addr, unsigned int size)
     Esp32LEDCState *s = ESP32_LEDC(opaque);
     uint64_t r = 0;
     switch (addr) {
+    case A_LEDC_CONF_REG:
+        /* ledc_get_freq() needs the slow clock's source (Arduino's tone()) */
+        r = s->conf_reg;
+        break;
+
     case A_LEDC_HSTIMER0_CONF_REG ... A_LEDC_LSTIMER3_CONF_REG:
         r = s->timer_conf_reg[(addr - A_LEDC_HSTIMER0_CONF_REG) / 0x8];
         break;
@@ -78,7 +83,7 @@ static void esp32_ledc_write(void *opaque, hwaddr addr,
 
             int div = (s->timer_conf_reg[chn]  & 0x007FFFE0) >> 5;
             int freq = 0; 
-            if(chn < 8){//HSTimer
+            if(chn < 4){//HSTimer
                 if(s->timer_conf_reg[chn]  & 0x02000000){//LEDC_TICK_SEL_HSTIMER
                     freq = 80000000L; //APB_CLK
                 }else{

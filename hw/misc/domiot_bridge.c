@@ -43,7 +43,9 @@
  *   run_until  {"t"}                        arm the time gate at t (left out:
  *                                           keep it), then resume
  *   pin_in     {"gpio","level"}             drive an input pin
- *   adc_in     {"channel","raw"}            an ADC channel's raw reading
+ *   adc_in     {"channel","raw"}            an ADC channel's raw reading: ADC1's
+ *                                           channels, then ADC2's (from 8 on the
+ *                                           ESP32, 10 on the S3, none on the C3)
  *   i2c_dev    {"bus","addr",...}           an I2C device the firmware can talk
  *                                           to (see "I2C devices" below)
  *   (the machine to domIOT also sends "spi" {"t","bus","data"}: each SPI
@@ -62,7 +64,7 @@
  *                                           new message replaces the device
  *   rmt_in     {"gpio","pulses":[ns,...]}   pulses (positive high, negative
  *                                           low) for the RMT receive channel
- *                                           on that GPIO (esp32c3_rmt.c)
+ *                                           on that GPIO (domiot_rmt.c)
  *   spi_dev    {"type","cs","uid"}           an RC522 RFID reader whose chip
  *                                           select is GPIO cs, with a card of
  *                                           that UID (hex) or none (domiot_spi_dev.c)
@@ -80,7 +82,9 @@
  *   stride   bytes per register, 1 by default (2 for INA219)
  *   replies  {"<hex of the last write>": "<hex>"}: a command device; a read
  *            returns the reply to the last write, else "default", then 0xff
- *            (AHT20, SHT31, BH1750)
+ *            (AHT20, SHT31, BH1750). With regs: once that write is done, the
+ *            reply's first byte is a register and the others go from it
+ *            (BMP180: 0xF4 starts a measure, whose result is at 0xF6)
  *   default  hex
  *   latch    ["mask:match:init", ...] hex bytes: a one-byte write w with
  *            (w & mask) == match is kept; a command device's reply key is
@@ -252,21 +256,24 @@ void domiot_bridge_pin(int gpio, int level)
     domiot_bridge_send(b, msg);
 }
 
+#define DOMIOT_PWM_CHANNELS 28      /* the LEDC's 16, then the two MCPWMs' 6 each */
+
 void domiot_bridge_pwm(int channel, uint64_t gpios, double duty, double freq)
 {
-    static double last_duty[16] = {-1, -1, -1, -1, -1, -1, -1, -1,
-                                   -1, -1, -1, -1, -1, -1, -1, -1};
-    static double last_freq[16];
-    static uint64_t last_gpios[16];
+    static double last_duty[DOMIOT_PWM_CHANNELS];
+    static double last_freq[DOMIOT_PWM_CHANNELS];
+    static uint64_t last_gpios[DOMIOT_PWM_CHANNELS];
+    static bool known[DOMIOT_PWM_CHANNELS];
     QDict *msg;
 
-    if (!domiot_bridge_active() || channel < 0 || channel >= 16) {
+    if (!domiot_bridge_active() || channel < 0 || channel >= DOMIOT_PWM_CHANNELS) {
         return;
     }
-    if (last_duty[channel] == duty && last_freq[channel] == freq &&
+    if (known[channel] && last_duty[channel] == duty && last_freq[channel] == freq &&
         last_gpios[channel] == gpios) {
         return;
     }
+    known[channel] = true;
     last_duty[channel] = duty;
     last_freq[channel] = freq;
     last_gpios[channel] = gpios;
@@ -698,6 +705,15 @@ static void domiot_i2c_end_write(DomiotI2cDev *d)
             d->latched[i] = d->wr->data[0];
         }
     }
+    if (d->is_regs && d->replies) {
+        GBytes *b = g_hash_table_lookup(d->replies, d->last);
+        gsize n = 0;
+        const uint8_t *p = b ? g_bytes_get_data(b, &n) : NULL;
+
+        for (gsize i = 1; i < n; i++) {
+            d->regs[(p[0] * d->stride + i - 1) & 0xff] = p[i];
+        }
+    }
     if (d->report && domiot_bridge_active()) {
         QDict *msg = domiot_bridge_event("i2c", domiot_bridge_now());
 
@@ -1042,6 +1058,8 @@ static void domiot_bridge_hello(DomiotBridge *b)
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
         "uart", "i2s", "uart_dev", "spi_dev", "rmt_in",
+        /* the parts' peripherals work on every machine, not on the C3's only */
+        "all_chips",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();
