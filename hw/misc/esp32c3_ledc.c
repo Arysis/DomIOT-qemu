@@ -12,6 +12,12 @@ static uint64_t esp32c3_ledc_read(void *opaque, hwaddr addr, unsigned int size)
     Esp32C3LEDCState *s = ESP32C3_LEDC(opaque);
     uint64_t r = 0;
     switch (addr) {
+    case A_LEDC_CONF_REG:
+        /* ledc_get_freq() aborts on a clock that is none of the three: Arduino's
+         * tone() and ledcReadFreq() call it */
+        r = s->conf_reg;
+        break;
+
     case A_LEDC_TIMER0_CONF_REG ... A_LEDC_TIMER3_CONF_REG:
         r = s->timer_conf_reg[(addr - A_LEDC_TIMER0_CONF_REG) / 0x8];
         break;
