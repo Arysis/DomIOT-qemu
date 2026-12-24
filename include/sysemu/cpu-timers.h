@@ -68,6 +68,12 @@ bool icount_configure(QemuOpts *opts, Error **errp);
 /* used by tcg vcpu thread to calc icount budget */
 int64_t icount_round(int64_t count);
 
+/*
+ * domIOT: until this QEMU_CLOCK_VIRTUAL time, vCPUs that run together take turns of
+ * about 1 us, so that a line that one of them bit-bangs keeps its timing.
+ */
+void icount_short_turns(int64_t until);
+
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);
 void icount_account_warp_timer(void);

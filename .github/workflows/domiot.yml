@@ -136,6 +136,7 @@ jobs:
           python3 tests/domiot/uart_dev_test.py build/qemu-system-xtensa
           python3 tests/domiot/rc522_test.py build/qemu-system-xtensa
           python3 tests/domiot/chips_test.py build/qemu-system-xtensa esp32s3 esp32
+          python3 tests/domiot/two_cores_test.py build/qemu-system-xtensa esp32s3 esp32
         env:
           DOMIOT_QEMU_ARGS: -L pc-bios
 

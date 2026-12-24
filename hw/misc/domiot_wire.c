@@ -20,10 +20,12 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
+#include "sysemu/cpu-timers.h"
 #include "hw/misc/domiot_wire.h"
 
 #define US 1000LL
 #define WIRE_DEVS 16
+#define WIRE_BUSY (6000 * US)    /* after an edge: a DHT's whole answer is 5 ms */
 #define WIRE_GPIOS 49    /* GPIO0 to 48, the ESP32-S3's */
 
 typedef enum { WIRE_DS18B20, WIRE_DHT } WireKind;
@@ -315,6 +317,7 @@ void domiot_wire_master(int gpio, bool low)
         if (!d->used || d->gpio != gpio) {
             continue;
         }
+        icount_short_turns(t + WIRE_BUSY);
         if (d->kind == WIRE_DHT) {
             if (!low && t - fell[gpio] >= 500 * US) { /* the start signal */
                 d->answer_at = t;

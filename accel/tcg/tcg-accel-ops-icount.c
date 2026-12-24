@@ -89,11 +89,35 @@ void icount_handle_deadline(void)
     }
 }
 
+/*
+ * domIOT: the vCPUs take turns, and the clock advances during the others' turns. A
+ * turn lasts up to the next timer, hundreds of microseconds: when two cores are busy,
+ * the firmware that bit-bangs a line on one of them would see a gap that no chip
+ * makes. Until this time (QEMU_CLOCK_VIRTUAL), the turns are short.
+ */
+#define ICOUNT_SHORT_TURN_NS 1000
+static int64_t icount_short_turns_end;
+
+void icount_short_turns(int64_t until)
+{
+    bool already = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < icount_short_turns_end;
+
+    icount_short_turns_end = until;
+    if (!already && icount_enabled() && current_cpu) {
+        cpu_exit(current_cpu); /* the turn in progress may be a long one */
+    }
+}
+
 /* Distribute the budget evenly across all CPUs */
 int64_t icount_percpu_budget(int cpu_count)
 {
     int64_t limit = icount_get_limit();
     int64_t timeslice = limit / cpu_count;
+
+    if (cpu_count > 1 &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < icount_short_turns_end) {
+        timeslice = MIN(timeslice, icount_round(ICOUNT_SHORT_TURN_NS));
+    }
 
     if (timeslice == 0) {
         timeslice = limit;
