@@ -60,6 +60,12 @@ restore.
 - The main loop of this fork uses its own GLib context. The qtest server and the
   incoming migration now use it too; they never ran before.
 - `-accel qtest` works: the CPU no longer needs TCG to be created.
+- The parts' peripherals reach the bridge on the three machines that domIOT drives
+  (`esp32c3-picsimlab`, `esp32s3` and `esp32-picsimlab` without PICSimLab): I2C, LEDC,
+  RMT in both directions, the ADCs, SPI, and the single-wire parts (DHT, DS18B20) on any
+  GPIO. `domiot_rmt.c` models the RMT of the three chips, each with its register map;
+  the ESP32-S3 uses the ESP32-C3's I2C and LEDC models, whose registers it shares, and
+  `esp32s3_sens.c` for its ADCs. `tests/domiot/chips_test.py` checks them all the same way.
 
 ## Tests
 

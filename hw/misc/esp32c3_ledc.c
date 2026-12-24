@@ -28,6 +28,8 @@ static uint64_t esp32c3_ledc_read(void *opaque, hwaddr addr, unsigned int size)
     case A_LEDC_CH3_CONF0_REG:
     case A_LEDC_CH4_CONF0_REG:
     case A_LEDC_CH5_CONF0_REG:
+    case A_LEDC_CH6_CONF0_REG:
+    case A_LEDC_CH7_CONF0_REG:
         r = s->channel_conf0_reg[(addr - A_LEDC_CH0_CONF0_REG) / 0x14];
         break;
     }
@@ -36,7 +38,7 @@ static uint64_t esp32c3_ledc_read(void *opaque, hwaddr addr, unsigned int size)
 
 static uint32_t esp32c3_ledc_get_percent(Esp32C3LEDCState *s, uint32_t value, int  channel)
 {
-    uint32_t duty_val =  (value >> 4) & ((1 << 14) - 1);
+    uint32_t duty_val =  (value >> 4) & ((1 << 15) - 1);
     uint32_t duty_res = 0;
     if (channel < 8) {
         /* get duty res for the high speed channel from high speed timer */
@@ -47,7 +49,7 @@ static uint32_t esp32c3_ledc_get_percent(Esp32C3LEDCState *s, uint32_t value, in
     }
 
     if(duty_res){
-        s->duty[channel] = (100.0 * (value & ((1 << 18) - 1))) / (16.0 * ((2 << (duty_res - 1)) - 1));
+        s->duty[channel] = (100.0 * (value & ((1 << 19) - 1))) / (16.0 * ((2 << (duty_res - 1)) - 1));
     } 
     else{
         s->duty[channel] = 0;
@@ -105,6 +107,8 @@ static void esp32c3_ledc_write(void *opaque, hwaddr addr,
     case A_LEDC_CH3_CONF0_REG:
     case A_LEDC_CH4_CONF0_REG:
     case A_LEDC_CH5_CONF0_REG:
+    case A_LEDC_CH6_CONF0_REG:
+    case A_LEDC_CH7_CONF0_REG:
         s->channel_conf0_reg[(addr - A_LEDC_CH0_CONF0_REG) / 0x14] = value;
         break;
 
@@ -114,6 +118,8 @@ static void esp32c3_ledc_write(void *opaque, hwaddr addr,
     case A_LEDC_CH3_DUTY_REG:
     case A_LEDC_CH4_DUTY_REG:
     case A_LEDC_CH5_DUTY_REG:
+    case A_LEDC_CH6_DUTY_REG:
+    case A_LEDC_CH7_DUTY_REG:
         ledn = (addr - A_LEDC_CH0_DUTY_REG) / 0x14; 
         led_set_intensity(&s->led[ledn], esp32c3_ledc_get_percent(s, value, ledn));
         qemu_set_irq(s->ledc_sync[0], (0x5000 | (ledn << 8) | led_get_intensity(&s->led[ledn])));

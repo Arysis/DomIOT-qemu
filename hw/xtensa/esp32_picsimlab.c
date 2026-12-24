@@ -48,6 +48,7 @@
 #include "chardev/char-serial.h"
 #include "hw/misc/domiot_timegate.h"
 #include "hw/misc/domiot_bridge.h"
+#include "hw/misc/domiot_matrix.h"
 
 #define TYPE_ESP32_SOC "xtensa.esp32-picsimlab"
 #define ESP32_SOC(obj) OBJECT_CHECK(Esp32SocState, (obj), TYPE_ESP32_SOC)
@@ -275,10 +276,54 @@ pdir_irq_handler(void *opaque, int n, int dir)
    picsimlab_dir_pin(n, dir);
 }
 
+/* domIOT: the LEDC, the RMT and the ADCs on the bridge (gpio_sig_map.h) */
+#define DOMIOT_ESP32_PINS 34                /* GPIO34 to 39 are inputs only */
+#define ESP32_LEDC_HS_SIG_OUT0_IDX 71       /* the eight low speed ones follow */
+#define ESP32_RMT_SIG_IN0_IDX 83
+#define ESP32_RMT_SIG_OUT0_IDX 87
+#define DOMIOT_ESP32_ADC_CHANNELS 18        /* ADC1's 8, then ADC2's 10 */
+
+static void domiot_ledc_changed(int channel)
+{
+    Esp32LEDCState *ledc = &global_s->ledc;
+    int timer = (ledc->channel_conf0_reg[channel] & 3) + (channel < 8 ? 0 : 4);
+    uint64_t gpios = domiot_matrix_out(&global_s->gpio, DOMIOT_ESP32_PINS, 0x1ff,
+                                       ESP32_LEDC_HS_SIG_OUT0_IDX + channel);
+
+    domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
+}
+
+static uint64_t domiot_rmt_gpios(int channel)
+{
+    return global_s ? domiot_matrix_out(&global_s->gpio, DOMIOT_ESP32_PINS, 0x1ff,
+                                        ESP32_RMT_SIG_OUT0_IDX + channel) : 0;
+}
+
+static int domiot_rmt_rx_gpio(int r, bool *inverted)
+{
+    return global_s ? domiot_matrix_in(&global_s->gpio, 6, ESP32_RMT_SIG_IN0_IDX + r,
+                                       inverted) : -1;
+}
+
+static bool domiot_rmt_in(int gpio, const int64_t *pulses, size_t n)
+{
+    return global_s && domiot_rmt_input(&global_s->domiot_rmt, gpio, pulses, n);
+}
+
+static void domiot_set_adc(int channel, int raw)
+{
+    Esp32SensState *s = ESP32_SENS(&(global_s->sens));
+
+    s->ADC_values[channel] = raw;
+}
+
 static void
 psync_irq_handler(void *opaque, int n, int dir)
 {
    picsimlab_dir_pin(-1, dir);
+   if ((dir & 0xf000) == 0x5000 && global_s) {
+       domiot_ledc_changed((dir >> 8) & 0xf);
+   }
 }
 
 static void
@@ -399,7 +444,7 @@ static void esp32_soc_reset(DeviceState *dev)
         if (s->wifi_dev) {
             device_cold_reset(s->wifi_dev);
         }
-        device_cold_reset(DEVICE(&s->rmt));
+        device_cold_reset(pinmap ? DEVICE(&s->rmt) : DEVICE(&s->domiot_rmt));
         device_cold_reset(DEVICE(&s->rgb));
     }
     if (s->requested_reset & ESP32_SOC_RESET_PROCPU) {
@@ -702,6 +747,11 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     //object_property_set_bool(OBJECT(&s->spi[3]),"xfer_32_bits",true, &error_abort);
     object_property_set_bool(OBJECT(&s->spi[2]),"use_cs",true, &error_abort);
     object_property_set_bool(OBJECT(&s->spi[3]),"use_cs",true, &error_abort);
+    if (!pinmap) {
+        /* domIOT: HSPI and VSPI, their bytes on the bridge */
+        s->spi[2].domiot_bus = 2;
+        s->spi[3].domiot_bus = 3;
+    }
     for (int i = 0; i < ESP32_SPI_COUNT; ++i) {        
         object_property_set_link(OBJECT(&s->spi[i]), "flash_enc", OBJECT(&s->flash_enc), &error_abort);
         qdev_realize(DEVICE(&s->spi[i]), &s->periph_bus, &error_fatal);
@@ -712,9 +762,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                            qdev_get_gpio_in(intmatrix_dev, ETS_SPI0_INTR_SOURCE + i));
     }
 
-    qdev_realize(DEVICE(&s->rmt), &s->periph_bus, &error_fatal);
-    esp32_soc_add_periph_device(sys_mem, &s->rmt, DR_REG_RMT_BASE);
-    sysbus_connect_irq(SYS_BUS_DEVICE(&s->rmt), 0,
+    /* domIOT: without PICSimLab, the RMT of the bridge takes the place of its own */
+    SysBusDevice *rmt = pinmap ? SYS_BUS_DEVICE(&s->rmt) : SYS_BUS_DEVICE(&s->domiot_rmt);
+
+    if (!pinmap) {
+        s->domiot_rmt.gpios = domiot_rmt_gpios;
+        s->domiot_rmt.rx_gpio = domiot_rmt_rx_gpio;
+        domiot_bridge_set_rmt_in_handler(domiot_rmt_in);
+        domiot_bridge_set_adc_handler(domiot_set_adc, DOMIOT_ESP32_ADC_CHANNELS);
+    }
+    qdev_realize(DEVICE(rmt), &s->periph_bus, &error_fatal);
+    esp32_soc_add_periph_device(sys_mem, rmt, DR_REG_RMT_BASE);
+    sysbus_connect_irq(rmt, 0,
                            qdev_get_gpio_in(intmatrix_dev, ETS_RMT_INTR_SOURCE));
 
     for (int i = 0; i < ESP32_I2C_COUNT; i++) {
@@ -965,7 +1024,11 @@ static void esp32_soc_init(Object *obj)
 
     object_initialize_child(obj, "ana", &s->ana, TYPE_ESP32_ANA);
 
-    object_initialize_child(obj, "rmt", &s->rmt, TYPE_ESP32_RMT);
+    if (pinmap) {
+        object_initialize_child(obj, "rmt", &s->rmt, TYPE_ESP32_RMT);
+    } else {
+        object_initialize_child(obj, "rmt", &s->domiot_rmt, TYPE_ESP32_DOMIOT_RMT);
+    }
 
     if(qemu_find_nic_info(TYPE_ESP32_WIFI, false, NULL)!=NULL)
 	    object_initialize_child(obj, "wifi", &s->wifi, TYPE_ESP32_WIFI);
@@ -1092,8 +1155,13 @@ static void esp32_machine_init_i2c(Esp32SocState *s)
      */
     DeviceState *i2c_master = DEVICE(&s->i2c[0]);
     I2CBus* i2c_bus = I2C_BUS(qdev_get_child_bus(i2c_master, "i2c"));
-    I2CSlave* tmp105 = i2c_slave_create_simple(i2c_bus, "tmp105", 0x48);
-    object_property_set_int(OBJECT(tmp105), "temperature", 25 * 1000, &error_fatal);
+    if (pinmap) {
+        I2CSlave* tmp105 = i2c_slave_create_simple(i2c_bus, "tmp105", 0x48);
+        object_property_set_int(OBJECT(tmp105), "temperature", 25 * 1000, &error_fatal);
+    } else {
+        /* domIOT's bridge plays the I2C devices, 0x48 included (ADS1115) */
+        picsimlab_i2c_event = domiot_bridge_i2c_event;
+    }
     i2c_slave_create_simple(i2c_bus, "picsimlab_i2c", 0x00);
 
     DeviceState *i2c_master1 = DEVICE(&s->i2c[1]);

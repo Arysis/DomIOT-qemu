@@ -21,6 +21,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/gpio/esp32_gpio.h"
+#include "hw/misc/domiot_wire.h"
 #include "sysemu/runstate.h"
 
 
@@ -46,11 +47,11 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
             break;
         case 0x3C: //GPIO_IN_REG
             qemu_set_irq(s->gpios_sync[0], -1); //request sync
-            r = s->gpio_in;
+            r = (uint32_t)domiot_wire_read(s->gpio_in);
             break;
         case 0x40: //GPIO_IN1_REG 
             qemu_set_irq(s->gpios_sync[0], -1); //request sync
-            r = s->gpio_in1;
+            r = domiot_wire_read((uint64_t)s->gpio_in1 << 32) >> 32;
             break;
         case 0x44: //GPIO_STATUS_REG
             r = s->gpio_status;
@@ -305,6 +306,12 @@ static void esp32_gpio_write(void *opaque, hwaddr addr, uint64_t value,
                 qemu_set_irq(s->gpios_dir[i], (s->gpio_enable & (1 << i)) ? 1 : 0); 
             }
         }
+    }
+
+    if (s->gpio_out != oldvalue || s->gpio_enable != oldenable ||
+        s->gpio_out1 != oldvalue1 || s->gpio_enable1 != oldenable1) {
+        domiot_wire_drive(s->gpio_enable | (uint64_t)s->gpio_enable1 << 32,
+                          s->gpio_out | (uint64_t)s->gpio_out1 << 32);
     }
 
     if ((s->gpio_out1 != oldvalue1)||(s->gpio_enable1 != oldenable1)) {

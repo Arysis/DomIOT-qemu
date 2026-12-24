@@ -72,6 +72,12 @@
 #include "hw/misc/esp32c3_jtag.h"
 #include "hw/display/esp_rgb.h"
 #include "hw/misc/domiot_timegate.h"
+#include "hw/misc/domiot_bridge.h"
+#include "hw/misc/domiot_matrix.h"
+#include "hw/misc/domiot_rmt.h"
+#include "hw/misc/esp32c3_ledc.h"
+#include "hw/misc/esp32s3_sens.h"
+#include "hw/i2c/esp32_i2c.h"
 
 #define TYPE_ESP32S3_SOC "xtensa.esp32s3"
 #define ESP32S3_SOC(obj) OBJECT_CHECK(Esp32s3SocState, (obj), TYPE_ESP32S3_SOC)
@@ -142,6 +148,11 @@ typedef struct Esp32s3SocState {
     ESP32S3GdmaState gdma;
     ESP32S3I2SState i2s[2];
     Esp32C3GpspiState spi2;     /* domIOT: GPSPI2, master transmissions */
+    /* domIOT: the parts' peripherals, for the bridge */
+    Esp32I2CState i2c[2];
+    Esp32C3LEDCState ledc;      /* the C3's registers, with 8 channels */
+    DomiotRmtState rmt;
+    Esp32s3SensState sens;
     ESP32S3ShaState sha;
     ESP32S3AesState aes;
     ESP32S3RsaState rsa;
@@ -605,6 +616,84 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
     g_free(name_apb);
 }
 
+/* --- domIOT: the parts' peripherals on the bridge ------------------------------- */
+
+#define DOMIOT_S3_PINS 49
+#define ESP32S3_LEDC_LS_SIG_OUT0_IDX 73     /* gpio_sig_map.h */
+#define ESP32S3_RMT_SIG_OUT0_IDX 81         /* RMT_SIG_IN0_IDX too */
+
+static Esp32s3SocState *domiot_soc;
+
+/* The slave that hands a bus's events over (picsimlab_i2c.c) calls this */
+extern int (*picsimlab_i2c_event)(const uint8_t id, const uint8_t addr, const uint16_t event);
+
+static void domiot_s3_ledc_changed(void *opaque, int n, int value)
+{
+    Esp32C3LEDCState *ledc = &domiot_soc->ledc;
+    int channel = (value >> 8) & 0xf;
+    int timer = ledc->channel_conf0_reg[channel] & 3;
+    uint64_t gpios = domiot_matrix_out(&domiot_soc->gpio.parent, DOMIOT_S3_PINS, 0x1ff,
+                                       ESP32S3_LEDC_LS_SIG_OUT0_IDX + channel);
+
+    domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
+}
+
+static uint64_t domiot_s3_rmt_gpios(int channel)
+{
+    return domiot_matrix_out(&domiot_soc->gpio.parent, DOMIOT_S3_PINS, 0x1ff,
+                             ESP32S3_RMT_SIG_OUT0_IDX + channel);
+}
+
+static int domiot_s3_rmt_rx_gpio(int r, bool *inverted)
+{
+    return domiot_matrix_in(&domiot_soc->gpio.parent, 6, ESP32S3_RMT_SIG_OUT0_IDX + r, inverted);
+}
+
+static bool domiot_s3_rmt_in(int gpio, const int64_t *pulses, size_t n)
+{
+    return domiot_rmt_input(&domiot_soc->rmt, gpio, pulses, n);
+}
+
+static void domiot_s3_set_adc(int channel, int raw)
+{
+    domiot_soc->sens.adc[channel] = raw;
+}
+
+static void domiot_s3_add(DeviceState *dev, hwaddr base)
+{
+    sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion_overlap(get_system_memory(), base,
+                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 1);
+}
+
+static void domiot_s3_init(Esp32s3SocState *ss, DeviceState *intmatrix)
+{
+    domiot_soc = ss;
+
+    picsimlab_i2c_event = domiot_bridge_i2c_event;
+    for (int i = 0; i < ARRAY_SIZE(ss->i2c); i++) {
+        domiot_s3_add(DEVICE(&ss->i2c[i]), i ? DR_REG_I2C1_EXT_BASE : DR_REG_I2C_EXT_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->i2c[i]), 0,
+                           qdev_get_gpio_in(intmatrix, ETS_I2C_EXT0_INTR_SOURCE + i));
+        i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(DEVICE(&ss->i2c[i]), "i2c")),
+                                "picsimlab_i2c", i);
+    }
+
+    domiot_s3_add(DEVICE(&ss->ledc), DR_REG_LEDC_BASE);
+    qdev_connect_gpio_out_named(DEVICE(&ss->ledc), ESP32C3_LEDC_SYNC, 0,
+                                qemu_allocate_irq(domiot_s3_ledc_changed, NULL, 0));
+
+    ss->rmt.gpios = domiot_s3_rmt_gpios;
+    ss->rmt.rx_gpio = domiot_s3_rmt_rx_gpio;
+    domiot_bridge_set_rmt_in_handler(domiot_s3_rmt_in);
+    domiot_s3_add(DEVICE(&ss->rmt), DR_REG_RMT_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&ss->rmt), 0,
+                       qdev_get_gpio_in(intmatrix, ETS_RMT_INTR_SOURCE));
+
+    domiot_s3_add(DEVICE(&ss->sens), DR_REG_SENS_BASE);
+    domiot_bridge_set_adc_handler(domiot_s3_set_adc, ESP32S3_SENS_ADC_CHANNELS);
+}
+
 static void esp32s3_machine_init(MachineState *machine)
 {
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
@@ -651,6 +740,15 @@ static void esp32s3_machine_init(MachineState *machine)
 
     object_initialize_child(OBJECT(ss), "gdma", &ss->gdma, TYPE_ESP32S3_GDMA);
     object_initialize_child(OBJECT(ss), "spi2", &ss->spi2, TYPE_ESP32C3_GPSPI);
+    for (int i = 0; i < ARRAY_SIZE(ss->i2c); i++) {
+        g_autofree char *name = g_strdup_printf("i2c%d", i);
+
+        object_initialize_child(OBJECT(ss), name, &ss->i2c[i], TYPE_ESP32_I2C);
+        ss->i2c[i].model = I2C_MODEL_ESP32C3;   /* the same registers */
+    }
+    object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32C3_LEDC);
+    object_initialize_child(OBJECT(ss), "rmt", &ss->rmt, TYPE_ESP32S3_RMT);
+    object_initialize_child(OBJECT(ss), "sens", &ss->sens, TYPE_ESP32S3_SENS);
     for (int i = 0; i < ARRAY_SIZE(ss->i2s); i++) {
         g_autofree char *name = g_strdup_printf("i2s%d", i);
 
@@ -835,6 +933,9 @@ static void esp32s3_machine_init(MachineState *machine)
                            qdev_get_gpio_in(intmatrix_dev, ETS_SPI2_INTR_SOURCE));
     }
 
+    /* domIOT: I2C, LEDC, RMT and the ADCs */
+    domiot_s3_init(ss, intmatrix_dev);
+
     /* SHA realization */
     {
         ss->sha.parent.gdma = ESP_GDMA(&ss->gdma);
@@ -907,7 +1008,6 @@ static void esp32s3_machine_init(MachineState *machine)
         memory_region_add_subregion_overlap(sys_mem, esp32s3_memmap[ESP32S3_MEMREGION_FRAMEBUF].base, &ss->rgb.vram, 0);
     }
 
-    esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.rmt", DR_REG_RMT_BASE, 0x1000);
     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
 
     

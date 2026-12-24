@@ -146,8 +146,8 @@ def main():
         assert read(f) == {"msg": "reply", "id": 21, "value": None}
         send(f, "wire_dev", id=22, gpio=5, type="ds18b20", rom="28")
         assert "needs its rom" in read(f)["error"]
-        send(f, "wire_dev", id=23, gpio=40, type="dht", data="0000000000")
-        assert read(f)["error"] == "wire_dev: a gpio 0 to 31"
+        send(f, "wire_dev", id=23, gpio=49, type="dht", data="0000000000")
+        assert read(f)["error"] == "wire_dev: a gpio 0 to 48"
 
         send(f, "setup", fast_idle=True)
         send(f, "run_until", t=SECOND // 100)

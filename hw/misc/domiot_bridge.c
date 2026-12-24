@@ -43,7 +43,9 @@
  *   run_until  {"t"}                        arm the time gate at t (left out:
  *                                           keep it), then resume
  *   pin_in     {"gpio","level"}             drive an input pin
- *   adc_in     {"channel","raw"}            an ADC channel's raw reading
+ *   adc_in     {"channel","raw"}            an ADC channel's raw reading: ADC1's
+ *                                           channels, then ADC2's (from 8 on the
+ *                                           ESP32, 10 on the S3, none on the C3)
  *   i2c_dev    {"bus","addr",...}           an I2C device the firmware can talk
  *                                           to (see "I2C devices" below)
  *   (the machine to domIOT also sends "spi" {"t","bus","data"}: each SPI
@@ -62,7 +64,7 @@
  *                                           new message replaces the device
  *   rmt_in     {"gpio","pulses":[ns,...]}   pulses (positive high, negative
  *                                           low) for the RMT receive channel
- *                                           on that GPIO (esp32c3_rmt.c)
+ *                                           on that GPIO (domiot_rmt.c)
  *   spi_dev    {"type","cs","uid"}           an RC522 RFID reader whose chip
  *                                           select is GPIO cs, with a card of
  *                                           that UID (hex) or none (domiot_spi_dev.c)
@@ -1042,6 +1044,8 @@ static void domiot_bridge_hello(DomiotBridge *b)
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
         "uart", "i2s", "uart_dev", "spi_dev", "rmt_in",
+        /* the parts' peripherals work on every machine, not on the C3's only */
+        "all_chips",
     };
     QDict *msg = domiot_bridge_msg("hello");
     QList *list = qlist_new();

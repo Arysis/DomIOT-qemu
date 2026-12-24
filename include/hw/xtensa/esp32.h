@@ -20,6 +20,7 @@
 #include "hw/misc/esp32_sens.h"
 #include "hw/misc/esp32_ana.h"
 #include "hw/ssi/esp32_rmt.h"
+#include "hw/misc/domiot_rmt.h"
 #include "hw/misc/esp32_wifi.h"
 #include "hw/misc/esp32_fe.h"
 #include "hw/misc/esp32_phya.h"
@@ -58,6 +59,7 @@ typedef struct Esp32SocState {
     Esp32SensState sens;
     Esp32AnaState ana;
     Esp32RmtState rmt;
+    DomiotRmtState domiot_rmt;  /* in its place without PICSimLab */
     Esp32WifiState wifi;
     Esp32FeState fe;
     Esp32PhyaState phya;

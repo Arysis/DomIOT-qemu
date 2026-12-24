@@ -34,6 +34,7 @@
 #include "qemu/main-loop.h"
 #include "hw/misc/domiot_timegate.h"
 #include "hw/misc/domiot_bridge.h"
+#include "hw/misc/domiot_matrix.h"
 
 /* domIOT bridge: the C3's GPIO0..21 and the ADC1 channels 0..4 */
 #define ESP32C3_GPIO_COUNT 22
@@ -61,7 +62,7 @@
 #include "hw/misc/esp32c3_iomux.h"
 #include "hw/misc/esp32c3_saradc.h"
 #include "hw/misc/esp32c3_ledc.h"
-#include "hw/misc/esp32c3_rmt.h"
+#include "hw/misc/domiot_rmt.h"
 #include "hw/ssi/esp32c3_gpspi.h"
 #include "hw/irq.h"
 #include "hw/misc/unimp.h"
@@ -122,7 +123,7 @@ struct Esp32C3MachineState
     Esp32C3IomuxState iomux;
     Esp32c3SarAdcState saradc;
     Esp32C3LEDCState ledc;
-    Esp32C3RmtState rmt;
+    DomiotRmtState rmt;
     Esp32C3GpspiState spi2;
     Esp32I2CState i2c;
 
@@ -398,14 +399,9 @@ static void domiot_ledc_changed(int channel)
 {
     Esp32C3LEDCState *ledc = &global_s->ledc;
     int timer = ledc->channel_conf0_reg[channel] & 3;
-    uint64_t gpios = 0;
+    uint64_t gpios = domiot_matrix_out(&global_s->gpio.parent, ESP32C3_GPIO_COUNT_DOMIOT, 0xff,
+                                       ESP32C3_LEDC_LS_SIG_OUT0_IDX + channel);
 
-    for (int i = 0; i < ESP32C3_GPIO_COUNT_DOMIOT; i++) {
-        if ((global_s->gpio.parent.gpio_out_sel[i] & 0xff) ==
-            ESP32C3_LEDC_LS_SIG_OUT0_IDX + channel) {
-            gpios |= 1ULL << i;
-        }
-    }
     domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
 }
 
@@ -414,36 +410,20 @@ static void domiot_ledc_changed(int channel)
 /* The pins an RMT channel drives */
 static uint64_t domiot_rmt_gpios(int channel)
 {
-    uint64_t gpios = 0;
-
-    for (int i = 0; global_s && i < ESP32C3_GPIO_COUNT_DOMIOT; i++) {
-        if ((global_s->gpio.parent.gpio_out_sel[i] & 0xff) ==
-            ESP32C3_RMT_SIG_OUT0_IDX + channel) {
-            gpios |= 1ULL << i;
-        }
-    }
-    return gpios;
+    return global_s ? domiot_matrix_out(&global_s->gpio.parent, ESP32C3_GPIO_COUNT_DOMIOT, 0xff,
+                                        ESP32C3_RMT_SIG_OUT0_IDX + channel) : 0;
 }
 
 /* The GPIO the RMT's receive channel r listens to through the GPIO matrix */
 static int domiot_rmt_rx_gpio(int r, bool *inverted)
 {
-    uint32_t sel;
-
-    if (!global_s) {
-        return -1;
-    }
-    sel = global_s->gpio.parent.gpio_in_sel[ESP32C3_RMT_SIG_OUT0_IDX + r];
-    if (!(sel & (1u << 6))) {
-        return -1;              /* not routed through the matrix */
-    }
-    *inverted = sel & (1u << 5);
-    return sel & 0x1f;
+    return global_s ? domiot_matrix_in(&global_s->gpio.parent, 5,
+                                       ESP32C3_RMT_SIG_OUT0_IDX + r, inverted) : -1;
 }
 
 static bool domiot_rmt_in(int gpio, const int64_t *pulses, size_t n)
 {
-    return global_s && esp32c3_rmt_input(&global_s->rmt, gpio, pulses, n);
+    return global_s && domiot_rmt_input(&global_s->rmt, gpio, pulses, n);
 }
 
 static void

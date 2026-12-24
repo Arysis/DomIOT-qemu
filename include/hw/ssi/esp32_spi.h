@@ -36,6 +36,9 @@ typedef struct Esp32SpiState {
     uint32_t miso_dlen_reg;
     uint32_t pin_reg;
     uint32_t peripheral_reg;
+    /* domIOT: the bus number of a SPI whose transactions go to the bridge, else 0 */
+    int domiot_bus;
+    bool dma_out, dma_in;       /* a DMA list was started for the next transaction */
     uint32_t outlink_reg;
     uint32_t inlink_reg;
     uint32_t dmaconfig_reg;
