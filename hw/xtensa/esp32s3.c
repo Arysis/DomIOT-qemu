@@ -75,6 +75,7 @@
 #include "hw/misc/domiot_bridge.h"
 #include "hw/misc/domiot_matrix.h"
 #include "hw/misc/domiot_rmt.h"
+#include "hw/misc/domiot_mcpwm.h"
 #include "hw/misc/esp32c3_ledc.h"
 #include "hw/misc/esp32s3_sens.h"
 #include "hw/i2c/esp32_i2c.h"
@@ -152,6 +153,7 @@ typedef struct Esp32s3SocState {
     Esp32I2CState i2c[2];
     Esp32C3LEDCState ledc;      /* the C3's registers, with 8 channels */
     DomiotRmtState rmt;
+    DomiotMcpwmState mcpwm[2];
     Esp32s3SensState sens;
     ESP32S3ShaState sha;
     ESP32S3AesState aes;
@@ -620,6 +622,7 @@ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, h
 
 #define DOMIOT_S3_PINS 49
 #define ESP32S3_LEDC_LS_SIG_OUT0_IDX 73     /* gpio_sig_map.h */
+#define ESP32S3_PWM0_OUT0A_IDX 160           /* PWM1's six follow */
 #define ESP32S3_RMT_SIG_OUT0_IDX 81         /* RMT_SIG_IN0_IDX too */
 
 static Esp32s3SocState *domiot_soc;
@@ -636,6 +639,12 @@ static void domiot_s3_ledc_changed(void *opaque, int n, int value)
                                        ESP32S3_LEDC_LS_SIG_OUT0_IDX + channel);
 
     domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
+}
+
+static uint64_t domiot_s3_mcpwm_gpios(int unit, int generator)
+{
+    return domiot_matrix_out(&domiot_soc->gpio.parent, DOMIOT_S3_PINS, 0x1ff,
+                             ESP32S3_PWM0_OUT0A_IDX + 6 * unit + generator);
 }
 
 static uint64_t domiot_s3_rmt_gpios(int channel)
@@ -682,6 +691,12 @@ static void domiot_s3_init(Esp32s3SocState *ss, DeviceState *intmatrix)
     domiot_s3_add(DEVICE(&ss->ledc), DR_REG_LEDC_BASE);
     qdev_connect_gpio_out_named(DEVICE(&ss->ledc), ESP32C3_LEDC_SYNC, 0,
                                 qemu_allocate_irq(domiot_s3_ledc_changed, NULL, 0));
+
+    for (int i = 0; i < ARRAY_SIZE(ss->mcpwm); i++) {
+        ss->mcpwm[i].unit = i;
+        ss->mcpwm[i].gpios = domiot_s3_mcpwm_gpios;
+        domiot_s3_add(DEVICE(&ss->mcpwm[i]), i ? DR_REG_PWM1_BASE : DR_REG_PWM0_BASE);
+    }
 
     ss->rmt.gpios = domiot_s3_rmt_gpios;
     ss->rmt.rx_gpio = domiot_s3_rmt_rx_gpio;
@@ -748,6 +763,8 @@ static void esp32s3_machine_init(MachineState *machine)
     }
     object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32C3_LEDC);
     object_initialize_child(OBJECT(ss), "rmt", &ss->rmt, TYPE_ESP32S3_RMT);
+    object_initialize_child(OBJECT(ss), "mcpwm0", &ss->mcpwm[0], TYPE_DOMIOT_MCPWM);
+    object_initialize_child(OBJECT(ss), "mcpwm1", &ss->mcpwm[1], TYPE_DOMIOT_MCPWM);
     object_initialize_child(OBJECT(ss), "sens", &ss->sens, TYPE_ESP32S3_SENS);
     for (int i = 0; i < ARRAY_SIZE(ss->i2s); i++) {
         g_autofree char *name = g_strdup_printf("i2s%d", i);

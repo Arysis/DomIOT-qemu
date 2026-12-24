@@ -6,6 +6,7 @@ QEMU runs each chip under qtest: this script writes the registers as ESP-IDF's d
 do, at each chip's addresses, and checks what reaches the bridge, or comes from it:
 
   - LEDC: a channel's duty, frequency and pin ("pwm"); its clock reads back;
+  - MCPWM on the S3 and the classic ESP32: the same, from its timers and generators;
   - ADC: the sample of a channel ("adc_in"), on both units;
   - a DHT ("wire_dev") on a pin, above GPIO31 where the chip has some: its 40 bits;
   - RMT: a transmission's symbols, tick and pins ("rmt"), with a refill in the middle,
@@ -51,6 +52,7 @@ CHIPS = {
         "rmt_txconf": 0x20, "rmt_rxconf": 0x30, "rmt_status": 0x60, "rmt_sys": 0xC0,
         "rmt_rxsize": 24, "rmt_txthr": 8, "rmt_rxend": 16,
         "i2c": [0x60013000, 0x60027000], "i2c_ops": (6, 1, 3, 2),
+        "mcpwm": [(0x6001E000, 160), (0x6002C000, 166)],
     },
     "esp32": {
         "machine": "esp32-picsimlab",
@@ -60,6 +62,7 @@ CHIPS = {
         "rmt": 0x3FF56000, "rmt_ram": 0x800, "rmt_words": 64, "rmt_tx": 2, "rmt_rx": 6,
         "rmt_rx_block": 6, "rmt_out": 87, "rmt_in": 83, "rmt_int": 0xA0, "rmt_txlim": 0xD0,
         "i2c": [0x3FF53000, 0x3FF67000], "i2c_ops": (0, 1, 2, 3),
+        "mcpwm": [(0x3FF5E000, 32), (0x3FF6C000, 108)],
     },
 }
 
@@ -163,6 +166,32 @@ def ledc(m):
     m.write(c["gpio"] + c["out_sel"] + 4 * c["pin"], 0x100)
 
 
+def mcpwm(m):
+    """What the legacy driver writes for a servo at 50 Hz (ESP32Servo on the S3)."""
+    c = m.c
+    if "mcpwm" not in c:
+        return  # the C3 has none
+    for unit, (base, signal) in enumerate(c["mcpwm"]):
+        m.write(c["gpio"] + c["out_sel"] + 4 * c["pin"], signal + 3)  # generator 1B
+        m.write(base, 15)  # 160 MHz / 16
+        m.write(base + 0x38, 0 | 1 << 2 | 2 << 4)  # each operator on its timer
+        m.write(base + 0x14, 9 | 19999 << 8)  # 1 MHz, 20 ms
+        m.write(base + 0x7C, 1500)  # comparator B
+        m.write(base + 0x8C, 2 | 1 << 6)  # high at zero, low at B
+        m.write(base + 0x18, 2 | 1 << 3)  # started, counting up
+        m.write(base + 0x7C, 2000)
+        pwm = m.take("pwm")
+        want = {"channel": 16 + 6 * unit + 3, "gpios": 1 << c["pin"]}
+        assert all({k: p[k] for k in want} == want for p in pwm), pwm
+        assert [round(p["duty"], 3) for p in pwm[-2:]] == [7.5, 10], pwm
+        assert abs(pwm[-1]["freq"] - 50) < 0.01, pwm
+        m.write(base + 0x18, 2 | 3 << 3)  # up and down: low from B to B
+        m.write(base + 0x8C, 1 << 6 | 2 << 18)
+        pwm = m.take("pwm")
+        assert abs(pwm[-1]["duty"] - 10) < 0.01 and abs(pwm[-1]["freq"] - 25) < 0.01, pwm
+    m.write(c["gpio"] + c["out_sel"] + 4 * c["pin"], 0x100)
+
+
 def adc(m):
     chip = m.c["machine"]
     m.tell("adc_in", channel=3, raw=2345)
@@ -170,6 +199,8 @@ def adc(m):
         m.write(0x60040020, 1 << 31 | 1 << 29 | 3 << 25)
         assert m.read(0x6004002C) & 0xFFF == 2345
         return
+    if chip == "esp32-picsimlab":  # calibrated in the eFuse: 1100 mV
+        assert m.read(0x3FF5A010) >> 8 & 0x1F == 0x10
     # SENS: a unit's register holds the pads, the start bit, "done" and the sample
     unit1, unit2, first2 = ((0x3FF48854, 0x3FF48894, 8) if chip == "esp32-picsimlab"
                             else (0x6000880C, 0x60008830, 10))
@@ -375,12 +406,12 @@ def main():
     for chip in sys.argv[2:]:
         m = Machine(sys.argv[1], chip)
         try:
-            for check in (ledc, adc, dht, rmt_tx, rmt_rx, i2c, spi):
+            for check in (ledc, mcpwm, adc, dht, rmt_tx, rmt_rx, i2c, spi):
                 try:
                     check(m)
                 except AssertionError as e:
                     raise AssertionError(f"{chip}, {check.__name__}: {e}") from None
-            print(f"OK: {chip}: LEDC, ADC, single-wire, RMT both ways, I2C, SPI", flush=True)
+            print(f"OK: {chip}: LEDC, MCPWM, ADC, single-wire, RMT both ways, I2C, SPI", flush=True)
         finally:
             m.proc.kill()
 

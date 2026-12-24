@@ -65,7 +65,9 @@ restore.
   RMT in both directions, the ADCs, SPI, and the single-wire parts (DHT, DS18B20) on any
   GPIO. `domiot_rmt.c` models the RMT of the three chips, each with its register map;
   the ESP32-S3 uses the ESP32-C3's I2C and LEDC models, whose registers it shares, and
-  `esp32s3_sens.c` for its ADCs. `tests/domiot/chips_test.py` checks them all the same way.
+  `esp32s3_sens.c` for its ADCs. `domiot_mcpwm.c` reports what the MCPWM of the ESP32
+  and the ESP32-S3 does to its pins (ESP32Servo uses it), as the LEDC does.
+  The classic ESP32's eFuse has an ADC reference (1100 mV), as every real chip. `tests/domiot/chips_test.py` checks them all the same way.
 
 ## Tests
 

@@ -256,21 +256,24 @@ void domiot_bridge_pin(int gpio, int level)
     domiot_bridge_send(b, msg);
 }
 
+#define DOMIOT_PWM_CHANNELS 28      /* the LEDC's 16, then the two MCPWMs' 6 each */
+
 void domiot_bridge_pwm(int channel, uint64_t gpios, double duty, double freq)
 {
-    static double last_duty[16] = {-1, -1, -1, -1, -1, -1, -1, -1,
-                                   -1, -1, -1, -1, -1, -1, -1, -1};
-    static double last_freq[16];
-    static uint64_t last_gpios[16];
+    static double last_duty[DOMIOT_PWM_CHANNELS];
+    static double last_freq[DOMIOT_PWM_CHANNELS];
+    static uint64_t last_gpios[DOMIOT_PWM_CHANNELS];
+    static bool known[DOMIOT_PWM_CHANNELS];
     QDict *msg;
 
-    if (!domiot_bridge_active() || channel < 0 || channel >= 16) {
+    if (!domiot_bridge_active() || channel < 0 || channel >= DOMIOT_PWM_CHANNELS) {
         return;
     }
-    if (last_duty[channel] == duty && last_freq[channel] == freq &&
+    if (known[channel] && last_duty[channel] == duty && last_freq[channel] == freq &&
         last_gpios[channel] == gpios) {
         return;
     }
+    known[channel] = true;
     last_duty[channel] = duty;
     last_freq[channel] = freq;
     last_gpios[channel] = gpios;

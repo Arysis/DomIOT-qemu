@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -165,6 +166,14 @@ static void esp32_efuse_read_op(Esp32EfuseState *s)
      if((!s->efuse_rd.blk0[1])&&(!s->efuse_rd.blk0[2])){
         s->efuse_rd.blk0[1] = 0x00c40a24;
         s->efuse_rd.blk0[2] = 0xfe1001;
+    }
+    /*
+     * domIOT: every chip leaves the factory with its ADC reference (ADC_VREF, 5 bits,
+     * sign and magnitude, 7 mV steps from 1100 mV). Without it ESP-IDF refuses to
+     * calibrate and Arduino's analogReadMilliVolts() is 0. "-0": exactly 1100 mV.
+     */
+    if (!extract32(s->efuse_rd.blk0[4], 8, 5)) {
+        s->efuse_rd.blk0[4] = deposit32(s->efuse_rd.blk0[4], 8, 5, 0x10);
     }
 
     memset(&s->efuse_rd_dis, 0, sizeof(s->efuse_rd_dis));

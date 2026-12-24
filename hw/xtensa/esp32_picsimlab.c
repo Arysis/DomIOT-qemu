@@ -281,6 +281,8 @@ pdir_irq_handler(void *opaque, int n, int dir)
 #define ESP32_LEDC_HS_SIG_OUT0_IDX 71       /* the eight low speed ones follow */
 #define ESP32_RMT_SIG_IN0_IDX 83
 #define ESP32_RMT_SIG_OUT0_IDX 87
+#define ESP32_PWM0_OUT0A_IDX 32
+#define ESP32_PWM1_OUT0A_IDX 108
 #define DOMIOT_ESP32_ADC_CHANNELS 18        /* ADC1's 8, then ADC2's 10 */
 
 static void domiot_ledc_changed(int channel)
@@ -291,6 +293,13 @@ static void domiot_ledc_changed(int channel)
                                        ESP32_LEDC_HS_SIG_OUT0_IDX + channel);
 
     domiot_bridge_pwm(channel, gpios, ledc->duty[channel], ledc->freq[timer]);
+}
+
+static uint64_t domiot_mcpwm_gpios(int unit, int generator)
+{
+    return global_s ? domiot_matrix_out(&global_s->gpio, DOMIOT_ESP32_PINS, 0x1ff,
+                                        (unit ? ESP32_PWM1_OUT0A_IDX : ESP32_PWM0_OUT0A_IDX) +
+                                        generator) : 0;
 }
 
 static uint64_t domiot_rmt_gpios(int channel)
@@ -799,6 +808,14 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     qdev_realize(DEVICE(&s->sens), &s->periph_bus, &error_fatal);
     esp32_soc_add_periph_device(sys_mem, &s->sens, DR_REG_SENS_BASE);
 
+    for (int i = 0; i < ARRAY_SIZE(s->mcpwm); i++) {
+        s->mcpwm[i].unit = i;
+        s->mcpwm[i].gpios = domiot_mcpwm_gpios;
+        qdev_realize(DEVICE(&s->mcpwm[i]), &s->periph_bus, &error_fatal);
+        esp32_soc_add_periph_device(sys_mem, &s->mcpwm[i],
+                                    i ? DR_REG_PWM1_BASE : DR_REG_PWM_BASE);
+    }
+
     qdev_realize(DEVICE(&s->ana), &s->periph_bus, &error_fatal);
     esp32_soc_add_periph_device(sys_mem, &s->ana, DR_REG_ANA_BASE);
 
@@ -1021,6 +1038,9 @@ static void esp32_soc_init(Object *obj)
     object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
 
     object_initialize_child(obj, "sens", &s->sens, TYPE_ESP32_SENS);
+
+    object_initialize_child(obj, "mcpwm0", &s->mcpwm[0], TYPE_DOMIOT_MCPWM);
+    object_initialize_child(obj, "mcpwm1", &s->mcpwm[1], TYPE_DOMIOT_MCPWM);
 
     object_initialize_child(obj, "ana", &s->ana, TYPE_ESP32_ANA);
 

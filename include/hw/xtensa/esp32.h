@@ -18,6 +18,7 @@
 #include "hw/misc/esp32_crosscore_int.h"
 #include "hw/ssi/esp32_spi.h"
 #include "hw/misc/esp32_sens.h"
+#include "hw/misc/domiot_mcpwm.h"
 #include "hw/misc/esp32_ana.h"
 #include "hw/ssi/esp32_rmt.h"
 #include "hw/misc/domiot_rmt.h"
@@ -57,6 +58,7 @@ typedef struct Esp32SocState {
     Esp32LEDCState ledc;
     Esp32EfuseState efuse;
     Esp32SensState sens;
+    DomiotMcpwmState mcpwm[2];
     Esp32AnaState ana;
     Esp32RmtState rmt;
     DomiotRmtState domiot_rmt;  /* in its place without PICSimLab */
