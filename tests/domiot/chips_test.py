@@ -316,12 +316,13 @@ def i2c(m):
 
     for bus, base in enumerate(m.c["i2c"]):
         addr = 0x48  # an ADS1115's: no other device may answer there
-        m.tell("i2c_dev", bus=bus, addr=addr, regs="00" * 16 + "abcdef")
+        m.tell("i2c_dev", bus=bus, addr=addr, regs="00" * 16 + "abcdef",
+               replies={"051234": "207788"})  # this write sets registers 0x20 and 0x21
         raw = run(base, [(start, 0), (wr, 2), (stop, 0)], [0x47 << 1, 0])
         assert raw & 1 << 10, f"bus {bus}: an absent device acknowledged"
         raw = run(base, [(start, 0), (wr, 4), (stop, 0)], [addr << 1, 0x05, 0x12, 0x34])
         assert raw & 1 << 7 and not raw & 1 << 10, (bus, hex(raw))
-        for reg, want in ((0x05, [0x12, 0x34]), (0x10, [0xAB, 0xCD])):
+        for reg, want in ((0x05, [0x12, 0x34]), (0x10, [0xAB, 0xCD]), (0x20, [0x77, 0x88])):
             raw = run(base, [(start, 0), (wr, 2), (start, 0), (wr, 1), (rd, 2), (stop, 0)],
                       [addr << 1, reg, addr << 1 | 1])
             assert raw & 1 << 7 and not raw & 1 << 10, (bus, hex(raw))

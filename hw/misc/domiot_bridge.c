@@ -82,7 +82,9 @@
  *   stride   bytes per register, 1 by default (2 for INA219)
  *   replies  {"<hex of the last write>": "<hex>"}: a command device; a read
  *            returns the reply to the last write, else "default", then 0xff
- *            (AHT20, SHT31, BH1750)
+ *            (AHT20, SHT31, BH1750). With regs: once that write is done, the
+ *            reply's first byte is a register and the others go from it
+ *            (BMP180: 0xF4 starts a measure, whose result is at 0xF6)
  *   default  hex
  *   latch    ["mask:match:init", ...] hex bytes: a one-byte write w with
  *            (w & mask) == match is kept; a command device's reply key is
@@ -698,6 +700,15 @@ static void domiot_i2c_end_write(DomiotI2cDev *d)
     for (int i = 0; d->wr->len == 1 && i < d->latches; i++) {
         if ((d->wr->data[0] & d->latch_mask[i]) == d->latch_match[i]) {
             d->latched[i] = d->wr->data[0];
+        }
+    }
+    if (d->is_regs && d->replies) {
+        GBytes *b = g_hash_table_lookup(d->replies, d->last);
+        gsize n = 0;
+        const uint8_t *p = b ? g_bytes_get_data(b, &n) : NULL;
+
+        for (gsize i = 1; i < n; i++) {
+            d->regs[(p[0] * d->stride + i - 1) & 0xff] = p[i];
         }
     }
     if (d->report && domiot_bridge_active()) {
