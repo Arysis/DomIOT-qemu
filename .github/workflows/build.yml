@@ -89,8 +89,10 @@ jobs:
         # Naming MinGW platforms: https://sourceforge.net/p/mingw-w64/wiki2/TypeTriplets/
         platform:
           - x86_64-linux-gnu
+          - aarch64-linux-gnu
           - x86_64-w64-mingw32
           - aarch64-apple-darwin
+          - x86_64-apple-darwin
         target: [xtensa-softmmu, riscv32-softmmu]
 
         include:
@@ -103,14 +105,28 @@ jobs:
             run_prerequisites: "./.github/workflows/scripts/prerequisites-native.sh"
             run_configure: "./.github/workflows/scripts/configure-native.sh"
 
+          - platform: aarch64-linux-gnu
+            # A Raspberry Pi with a 64-bit system, an ARM server: same Debian, same Glibc
+            runs_on: ubuntu-22.04-arm
+            container: debian:11.11
+            shell: bash -e {0}
+            run_prerequisites: "./.github/workflows/scripts/prerequisites-native.sh"
+            run_configure: "./.github/workflows/scripts/configure-native.sh"
+
           - platform: x86_64-w64-mingw32
             runs_on: windows-2022
             shell: msys2 {0}
             run_configure: "./.github/workflows/scripts/configure-win.sh"
 
           - platform: aarch64-apple-darwin
-            # macos-15 runners are Apple Silicon: the binaries are arm64.
-            runs_on: macos-15
+            # Built on Intel too: GitHub's Apple Silicon machines are not always given to us
+            runs_on: macos-15-intel
+            shell: bash -e {0}
+            run_prerequisites: "./.github/workflows/scripts/prerequisites-macos.sh"
+            run_configure: "./.github/workflows/scripts/configure-macos.sh"
+
+          - platform: x86_64-apple-darwin
+            runs_on: macos-15-intel
             shell: bash -e {0}
             run_prerequisites: "./.github/workflows/scripts/prerequisites-macos.sh"
             run_configure: "./.github/workflows/scripts/configure-macos.sh"
@@ -126,7 +142,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Use Debian archive repositories (${{ matrix.target }} @ ${{ matrix.platform }})
-        if : ${{ matrix.platform == 'x86_64-linux-gnu' }}
+        if : ${{ endsWith(matrix.platform, '-linux-gnu') }}
         run: |
           # Debian 11 (bullseye) reached EOL and its packages were moved from
           # deb.debian.org to archive.debian.org. The archived Release files are
@@ -136,6 +152,8 @@ jobs:
 
       - name: Install prerequisites (${{ matrix.target }} @ ${{ matrix.platform }})
         if : ${{ matrix.platform != 'x86_64-w64-mingw32' }}
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           ${{ matrix.run_prerequisites }}
 
@@ -163,17 +181,24 @@ jobs:
         env:
           VERSION: ${{ needs.Vars.outputs.VERSION }}
           TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           ${{ matrix.run_configure }}
 
       - name: Build (${{ matrix.target }} @ ${{ matrix.platform }})
         run: |
+          export PATH="$PWD/macos/tools/bin:$PATH"   # a Mac's ninja; nothing elsewhere
           ninja -C build install
 
       - name: Bundle Windows DLLs (${{ matrix.target }} @ ${{ matrix.platform }})
         if : ${{ matrix.platform == 'x86_64-w64-mingw32' }}
         run: |
           ./.github/workflows/scripts/bundle-win-dlls.sh install/qemu/bin
+
+      - name: Bundle macOS libraries (${{ matrix.target }} @ ${{ matrix.platform }})
+        if : ${{ endsWith(matrix.platform, '-apple-darwin') }}
+        run: |
+          ./.github/workflows/scripts/bundle-mac-dylibs.sh install/qemu macos/libraries/lib
 
       - name: Package (${{ matrix.target }} @ ${{ matrix.platform }})
         env:
@@ -194,7 +219,7 @@ jobs:
       # machine paused and look at its time gate. A missing ROM, DLL or domIOT
       # feature stops here, with QEMU's message (phase 1 review, finding 10).
       - name: Smoke test of the packaged emulator (${{ matrix.target }} @ ${{ matrix.platform }})
-        if: ${{ matrix.target == 'riscv32-softmmu' }}
+        if: ${{ matrix.target == 'riscv32-softmmu' && matrix.platform != 'aarch64-apple-darwin' }}
         timeout-minutes: 3
         run: |
           # Type the commands once the monitor prompt is up: on Windows, keys
@@ -322,4 +347,4 @@ jobs:
 
             - `riscv32-softmmu`: ESP32-C3 (`qemu-system-riscv32`), the chip of domIOT's first milestones.
             - `xtensa-softmmu`: ESP32 (`qemu-system-xtensa`).
-            - Platforms: Linux x86_64 (glibc 2.31 or newer), Windows x86_64 and, when its build ran, macOS on Apple Silicon. The Windows binaries are not signed yet: SmartScreen may warn on first start.
+            - Platforms: Linux x86_64 and ARM64 (glibc 2.31 or newer), Windows x86_64 and macOS (Apple Silicon and Intel), when its build ran. The Windows binaries are not signed yet: SmartScreen may warn on first start.
