@@ -1,38 +1,34 @@
 #!/usr/bin/env bash
 
+# The tools and libraries come from conda-forge: ready-made for both kinds of Macs, from
+# macOS 11 on. (Homebrew has none left for Intel, and builds each one, for hours.)
+#   macos/tools: for this Mac; macos/libraries: for the Macs the emulator is for
+
 set -euo pipefail
 
-brew install \
-  glib \
-  libgcrypt \
-  libslirp \
-  ninja \
-  pixman \
-  pkg-config \
-  sdl2 \
-&& :
+case "${PLATFORM}" in
+  aarch64-apple-darwin) libraries=osx-arm64 ;;
+  x86_64-apple-darwin) libraries=osx-64 ;;
+esac
+case "$(uname -m)" in
+  arm64) here=osx-arm64 ;;
+  *) here=osx-64 ;;
+esac
 
-# workaround if deprecated module 'distutils.version' is missing
-# https://peps.python.org/pep-0632/#migration-advice
-# https://pypi.org/project/looseversion/
-#
-# Used for building only, not for qemu run-time
-#
-# Also if something goes wrong, 'setup-python' action can be used
-# as a general solution, https://github.com/actions/runner-images/issues/8932#issuecomment-1836013315)
-PYFIX_FILE=/usr/local/Cellar/glib/2.78.1/share/glib-2.0/codegen/utils.py
-if [ -f "${PYFIX_FILE}" ] ; then
-  echo "Fixing ${PYFIX_FILE}"
-  python3 -m pip install --upgrade pip
-  python3 -m pip install looseversion
+mkdir -p macos
+curl --fail --location --silent --show-error --retry 5 --output macos/micromamba \
+  "https://github.com/mamba-org/micromamba-releases/releases/download/2.8.1-1/micromamba-${here}"
+chmod +x macos/micromamba
+export MAMBA_ROOT_PREFIX="${PWD}/macos/root"
 
-  sed -i '' "s/distutils.version/looseversion/" "${PYFIX_FILE}"
-fi
+macos/micromamba create --yes --quiet --prefix macos/tools --platform "${here}" \
+  --channel conda-forge --override-channels python=3.12 meson=1.7 ninja pkg-config
+macos/micromamba create --yes --quiet --prefix macos/libraries --platform "${libraries}" \
+  --channel conda-forge --override-channels glib libgcrypt libslirp pixman zlib
 
-echo "Installing meson and tomli"
-python3 -m pip install --break-system-packages --user meson==1.7.0 tomli==2.2.1
-
-# dbg
-command -v python3
-python3 --version
-python3 -m pip freeze
+# These describe the libraries, and are plain scripts: found next to the tools
+for script in macos/libraries/bin/{libgcrypt,gpg-error,gpgrt}-config; do
+  if [ -f "${script}" ]; then
+    ln -s "${PWD}/${script}" macos/tools/bin/
+  fi
+done
