@@ -31,8 +31,8 @@
 /**
  * Values for SYSTEM_PLL_FREQ_SEL
  */
-#define ESP32S3_FREQ_SEL_PLL_480    0
-#define ESP32S3_FREQ_SEL_PLL_320    1
+#define ESP32S3_FREQ_SEL_PLL_480    1
+#define ESP32S3_FREQ_SEL_PLL_320    0
 
 /**
  * Values for SYSTEM_CPUPERIOD_SEL

@@ -71,6 +71,7 @@ restore.
 - The cycle counters of the ESP32-S3 and the ESP32-C3 run at the frequency that the clock
   registers say, and the registers keep what the firmware writes. It read 80 MHz while they
   ran at 40 and 160: `pulseIn()` measured half of a pulse, or twice.
+  On the ESP32-S3, `PLL_FREQ_SEL` is 1 for 480 MHz: the header had it the wrong way round.
 - The parts that answer the pins at once (HC-SR04, HX711, matrix keypad, TM1637), a flow
   meter's pulses, a sine on an ADC channel (`logic_dev`, `domiot_logic.c`) and a microSD card
   on SPI, from an image file (`spi_dev` of type `sd`, `domiot_sdcard.c`). domIOT has the same
