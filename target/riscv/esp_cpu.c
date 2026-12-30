@@ -79,6 +79,18 @@ static uint64_t esp_cpu_get_cycles(ESPCPUCycleCounter* cc)
 }
 
 
+void esp_cpu_set_hz(EspRISCVCPU *cpu, uint32_t hz)
+{
+    ESPCPUCycleCounter *counters[] = { &cpu->cc_user, &cpu->cc_machine };
+
+    for (size_t i = 0; i < ARRAY_SIZE(counters); i++) {
+        esp_cpu_get_cycles(counters[i]);    /* those until now, at the former pace */
+        counters[i]->divider = 1000000000000ULL / hz;
+        counters[i]->former_rem_cycles = 0;
+    }
+}
+
+
 /**
  * Convert the given environment to the an ESP CPU.
  * The environment is the field part of RISCVCPU, so retrieve the RISCVCPU address.

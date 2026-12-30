@@ -12,6 +12,8 @@ pins, as a button would:
     GPIO_STATUS_W1TC lowers it;
   - a low-level interrupt stays while its pin is held low;
   - a rising edge on GPIO38 sets GPIO_PCPU_INT1;
+  - after a reset, the PLL runs at 480 MHz as on the chip (PLL_FREQ_SEL is 1), and its
+    calibration is over: ESP-IDF aborts on 240 MHz out of a PLL at 320 MHz;
   - GPSPI2 (a screen's bus): a command byte and data from W0, then data from
     the GDMA channel tied to SPI2, come out as "spi" messages on bus 2, with
     TRANS_DONE; LSB first is bit 25 of CTRL on the S3.
@@ -30,6 +32,9 @@ STATUS, STATUS_W1TC, STATUS1, STATUS1_W1TC = 0x44, 0x4C, 0x50, 0x58
 PCPU_INT, PCPU_INT1 = 0x5C, 0x68
 FALLING, RISING, LOW = 2, 1, 4
 INT_ENA = 1 << 13
+
+CPU_PER_CONF, PLL_480 = 0x600C0010, 1 << 2
+ANA_CONF0, BBPLL_CAL_DONE = 0x6000E040, 1 << 24
 
 SPI2 = 0x60024000
 CMD, ADDR, CTRL, USER, USER1, USER2, MS_DLEN = 0x00, 0x04, 0x08, 0x10, 0x14, 0x18, 0x1C
@@ -181,6 +186,9 @@ def main():
         q.writel(GPIO + 0x14, 1 << 15)           # OUT1_W1TS: GPIO47 high
         q.writel(GPIO + 0x30, 1 << 15)           # ENABLE1_W1TS: then an output
         assert pin_message() == (47, 1)
+
+        assert q.readl(CPU_PER_CONF) == PLL_480, "the PLL is not at 480 MHz"
+        assert q.readl(ANA_CONF0) & BBPLL_CAL_DONE
 
         # GPSPI2 from W0: command 0x2C (a screen's "write memory") and 4 bytes
         assert q.readl(SPI2 + 0xF0) != 0, "no GPSPI2 at 0x60024000"

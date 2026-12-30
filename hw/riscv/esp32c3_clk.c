@@ -18,6 +18,8 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/riscv/esp32c3_clk.h"
+#include "hw/core/cpu.h"
+#include "esp_cpu.h"
 #include "hw/riscv/esp32c3_clk_defs.h"
 #include "qemu/crc32c.h"
 #include "exec/address-spaces.h"
@@ -76,6 +78,30 @@ static void esp32c3_clock_rtc_mem_crc(ESP32C3ClockState *s)
     s->rtc_fastmem_crc = crc32c(0xffffffff, buf, len);
 }
 
+/* domIOT: the cycle counter runs at the frequency that the firmware reads here. pulseIn()
+ * counts its cycles. */
+static void esp32c3_clock_update(ESP32C3ClockState *s)
+{
+    const uint32_t divider = FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, PRE_DIV_CNT) + 1;
+    uint32_t hz;
+
+    switch (FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, SOC_CLK_SEL)) {
+    case ESP32C3_CLK_SEL_PLL:
+        hz = FIELD_EX32(s->cpuperconf, SYSTEM_CPU_PER_CONF, CPUPERIOD_SEL)
+             == ESP32C3_PERIOD_SEL_160 ? 160000000 : 80000000;
+        break;
+    case ESP32C3_CLK_SEL_RCFAST:
+        hz = 17500000 / divider;
+        break;
+    default:
+        hz = 40000000 / divider;
+        break;
+    }
+    if (first_cpu && object_dynamic_cast(OBJECT(first_cpu), TYPE_ESP_RISCV_CPU)) {
+        esp_cpu_set_hz(ESP_CPU(first_cpu), hz);
+    }
+}
+
 static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ESP32C3ClockState *s = ESP32C3_CLOCK(opaque);
@@ -124,6 +150,19 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
         case A_SYSTEM_CPU_INTR_FROM_CPU_3:
             esp32c3_write_cpu_intr(s, (addr - A_SYSTEM_CPU_INTR_FROM_CPU_0) / sizeof(uint32_t), value);
             break;
+        case A_SYSTEM_CPU_PER_CONF:
+            s->cpuperconf = value;
+            esp32c3_clock_update(s);
+            break;
+        case A_SYSTEM_SYSCLK_CONF: {
+            /* The crystal's frequency is read-only */
+            const uint32_t fixed = R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_MASK
+                                   | R_SYSTEM_SYSCLK_CONF_CLK_DIV_EN_MASK;
+
+            s->sysclk = (s->sysclk & fixed) | (value & ~fixed);
+            esp32c3_clock_update(s);
+            break;
+        }
         case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
             s->sys_ext_dev_enc_dec_ctrl = value;
             break;
@@ -161,6 +200,8 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
     /* Divider for PLL clock and APB  frequency */
     s->cpuperconf = (ESP32C3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
                     (ESP32C3_FREQ_SEL_PLL_480 << R_SYSTEM_CPU_PER_CONF_PLL_FREQ_SEL_SHIFT);
+
+    esp32c3_clock_update(s);
 
     /* Initialize the IRQs */
     s->levels = 0;

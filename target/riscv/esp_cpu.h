@@ -71,3 +71,6 @@ typedef struct EspRISCVCPUClass {
     bool (*parent_exec_interrupt)(CPUState *cpu, int interrupt_request);
 
 } EspRISCVCPUClass;
+
+/* domIOT: the frequency of the cycle counters */
+void esp_cpu_set_hz(EspRISCVCPU *cpu, uint32_t hz);

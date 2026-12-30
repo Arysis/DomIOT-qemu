@@ -68,6 +68,9 @@
  *   spi_dev    {"type","cs","uid"}           an RC522 RFID reader whose chip
  *                                           select is GPIO cs, with a card of
  *                                           that UID (hex) or none (domiot_spi_dev.c)
+ *   logic_dev  {"type",...}                 an HC-SR04, HX711, keypad, TM1637, pulses or
+ *                                           a wave on the ADC (domiot_logic.c); a TM1637
+ *                                           tells its digits in a "logic" message
  *   wire_dev   {"gpio","type",...}          a DS18B20 or DHT on a GPIO, played
  *                                           from the virtual clock (domiot_wire.c)
  *   query      {"id","what"}                clock | net_time | fired
@@ -123,6 +126,7 @@
 #include "sysemu/runstate.h"
 #include "hw/misc/domiot_bridge.h"
 #include "hw/misc/domiot_serial.h"
+#include "hw/misc/domiot_logic.h"
 #include "hw/misc/domiot_wire.h"
 #include "hw/misc/domiot_spi_dev.h"
 
@@ -250,6 +254,9 @@ void domiot_bridge_pin(int gpio, int level)
     }
     b->pins[gpio] = level;
     domiot_spi_dev_pin(gpio, level);
+    if (logic_on(gpio)) {
+        return;     /* the part on it answers by itself: domIOT has no use for its edges */
+    }
     msg = domiot_bridge_event("pin", domiot_bridge_now());
     qdict_put_int(msg, "gpio", gpio);
     qdict_put_int(msg, "level", level);
@@ -308,7 +315,7 @@ void domiot_bridge_spi(int bus, const uint8_t *data, size_t len)
     QDict *msg;
     g_autofree char *hex = NULL;
 
-    if (!domiot_bridge_active()) {
+    if (!domiot_bridge_active() || sdcard_selected()) {
         return;
     }
     hex = domiot_hex(data, len);
@@ -864,6 +871,31 @@ static void domiot_bridge_set(const char *path, const char *prop, QObject *value
     object_property_set_qobject(obj, prop, value, errp);
 }
 
+void domiot_bridge_drive(int gpio, bool level)
+{
+    QBool *value = qbool_from_bool(level);
+    g_autofree char *prop = g_strdup_printf("gpio%d", gpio);
+
+    domiot_bridge_set("/machine/gpio", prop, QOBJECT(value), NULL);
+    qobject_unref(value);
+}
+
+void domiot_bridge_say(const char *format, ...)
+{
+    g_autofree char *text = NULL;
+    QObject *msg;
+    va_list args;
+
+    if (!domiot_bridge_active()) {
+        return;
+    }
+    va_start(args, format);
+    text = g_strdup_vprintf(format, args);
+    va_end(args);
+    msg = qobject_from_json(text, &error_abort);
+    domiot_bridge_send(the_bridge, qobject_to(QDict, msg));
+}
+
 static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
 {
     const char *kind = qdict_get_try_str(in, "msg");
@@ -981,6 +1013,12 @@ static void domiot_bridge_handle(DomiotBridge *b, QDict *in)
         domiot_i2c_dev(in, &err);
     } else if (!strcmp(kind, "wire_dev")) {
         domiot_wire_dev(in, &err);
+    } else if (!strcmp(kind, "logic_dev")) {
+        const char *wrong = logic_dev(in);
+
+        if (wrong) {
+            error_setg(&err, "%s", wrong);
+        }
     } else if (!strcmp(kind, "i2s_in")) {
         domiot_i2s_in(in, &err);
     } else if (!strcmp(kind, "query")) {
@@ -1057,7 +1095,7 @@ static void domiot_bridge_hello(DomiotBridge *b)
 {
     static const char *const features[] = {
         "run_until", "sleep", "pins", "serial", "power", "adc", "i2c", "pwm", "rmt", "wire", "spi",
-        "uart", "i2s", "uart_dev", "spi_dev", "rmt_in",
+        "uart", "i2s", "uart_dev", "spi_dev", "rmt_in", "logic", "sd",
         /* the parts' peripherals work on every machine, not on the C3's only */
         "all_chips",
     };

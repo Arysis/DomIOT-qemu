@@ -16,6 +16,7 @@
 #include "hw/hw.h"
 #include "hw/sysbus.h"
 #include "hw/misc/esp32_sens.h"
+#include "hw/misc/domiot_logic.h"
 
 
 static uint64_t esp32_sens_read(void *opaque, hwaddr addr, unsigned int size)
@@ -25,11 +26,11 @@ static uint64_t esp32_sens_read(void *opaque, hwaddr addr, unsigned int size)
     //printf("esp32_sens_read 0x%lx\n",addr);
     switch(addr) {
     case 0x54://SENS_MEAS1_START_SAR
-        return 0x10000+s->ADC_values[s->channel1];
+        return 0x10000 + (int)logic_adc(s->channel1, s->ADC_values[s->channel1]);
     case 0x84://SENS_SAR_TOUCH_CTRL2_REG
 	return (1<<10);
     case 0x94://SENS_MEAS2_START_SAR
-	return 0x10000+s->ADC_values[s->channel2+8];
+	return 0x10000 + (int)logic_adc(s->channel2 + 8, s->ADC_values[s->channel2 + 8]);
     }
 // 2=gpio2, 3=gpio15, 4=gpio14(13?), 5=gpio12, 7=gpio27, 8=gpio33, 9=gpio32
 // land +/- 300: 2=12166,31743 15=13618,31585 13=15277,31743 12=16798,31743 27=18388,3071 33=13791,2993 32=12166,2914

@@ -12,7 +12,8 @@
  * and HLTA; anything else times out, as with no card.
  *
  * domIOT sends {"msg":"spi_dev","type":"rc522","cs":<gpio>,"uid":"<hex>"}: an
- * empty uid takes the card away. A new uid is a new card, idle.
+ * empty uid takes the card away. A new uid is a new card, idle. A microSD card,
+ * {"type":"sd","cs":<gpio>,"path":"<image>"}, is domiot_sdcard.c's.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 or
@@ -22,6 +23,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qapi/qmp/qdict.h"
+#include "hw/misc/domiot_logic.h"
 #include "hw/misc/domiot_spi_dev.h"
 
 enum {
@@ -257,6 +259,12 @@ bool domiot_spi_dev_xfer(const uint8_t *mosi, uint8_t *miso, size_t n)
 {
     Rc522 *r = &reader;
 
+    if (sdcard_selected()) {
+        for (size_t i = 0; i < n; i++) {
+            miso[i] = sdcard_byte(mosi[i]);
+        }
+        return true;
+    }
     if (!r->used || !r->selected) {
         return false;
     }
@@ -270,6 +278,7 @@ void domiot_spi_dev_pin(int gpio, int level)
 {
     Rc522 *r = &reader;
 
+    sdcard_pin(gpio, level);
     if (r->used && gpio == r->cs) {
         r->selected = !level;
         r->pos = 0;     /* a new frame starts at each select */
@@ -285,8 +294,16 @@ void domiot_spi_dev_msg(QDict *in, Error **errp)
     size_t len = uid ? strlen(uid) : 0;
     uint8_t bytes[10];
 
+    if (type && !strcmp(type, "sd")) {
+        const char *wrong = sdcard_dev(in);
+
+        if (wrong) {
+            error_setg(errp, "%s", wrong);
+        }
+        return;
+    }
     if (!type || strcmp(type, "rc522")) {
-        error_setg(errp, "spi_dev: the only type is rc522");
+        error_setg(errp, "spi_dev: type rc522 or sd");
         return;
     }
     if (cs < 0 || cs > 63) {
