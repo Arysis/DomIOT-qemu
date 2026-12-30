@@ -21,6 +21,7 @@
 #include "qapi/error.h"
 #include "qemu/timer.h"
 #include "sysemu/cpu-timers.h"
+#include "hw/misc/domiot_logic.h"
 #include "hw/misc/domiot_wire.h"
 
 #define US 1000LL
@@ -366,9 +367,28 @@ void domiot_wire_drive(uint64_t enable, uint64_t out)
 {
     uint64_t pins = domiot_wire_pins();
 
+    domiot_logic_drive(enable, out);
+
     for (int i = 0; pins && i < WIRE_GPIOS; i++) {
         if (pins & (1ull << i)) {
             domiot_wire_master(i, (enable & ~out) & (1ull << i));
+        }
+    }
+}
+
+/* The same for the parts of domiot_logic.c, which hear of each edge */
+void domiot_logic_drive(uint64_t enable, uint64_t out)
+{
+    static uint64_t last_enable, last_out;
+    uint64_t changed = (enable ^ last_enable) | (out ^ last_out);
+
+    last_enable = enable;
+    last_out = out;
+    for (; changed; changed &= changed - 1) {
+        int gpio = ctz64(changed);
+
+        if (logic_on(gpio)) {
+            logic_master(gpio, enable >> gpio & 1 ? (int)(out >> gpio & 1) : -1);
         }
     }
 }

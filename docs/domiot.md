@@ -68,6 +68,11 @@ restore.
   `esp32s3_sens.c` for its ADCs. `domiot_mcpwm.c` reports what the MCPWM of the ESP32
   and the ESP32-S3 does to its pins (ESP32Servo uses it), as the LEDC does.
   The classic ESP32's eFuse has an ADC reference (1100 mV), as every real chip. `tests/domiot/chips_test.py` checks them all the same way.
+- The parts that answer the pins at once (HC-SR04, HX711, matrix keypad, TM1637), a flow
+  meter's pulses, a sine on an ADC channel (`logic_dev`, `domiot_logic.c`) and a microSD card
+  on SPI, from an image file (`spi_dev` of type `sd`, `domiot_sdcard.c`). domIOT has the same
+  two files for its own emulators, in `emulators/common`: change both.
+  `tests/domiot/logic_test.py` plays them without firmware.
 
 ## Tests
 

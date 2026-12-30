@@ -16,6 +16,7 @@
 #include "qemu/osdep.h"
 #include "qemu/host-utils.h"
 #include "hw/misc/esp32s3_sens.h"
+#include "hw/misc/domiot_logic.h"
 
 #define SAR_MEAS1_CTRL2     0x0c
 #define SAR_MEAS2_CTRL2     0x30
@@ -33,7 +34,8 @@ static uint32_t esp32s3_sens_sample(Esp32s3SensState *s, uint32_t ctrl, int unit
     if (!pads || channel >= ESP32S3_SENS_UNIT_CHANNELS) {
         return 0;
     }
-    return s->adc[unit * ESP32S3_SENS_UNIT_CHANNELS + channel];
+    channel += unit * ESP32S3_SENS_UNIT_CHANNELS;
+    return logic_adc(channel, s->adc[channel]);
 }
 
 static uint64_t esp32s3_sens_read(void *opaque, hwaddr addr, unsigned size)

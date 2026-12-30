@@ -23,6 +23,12 @@ void domiot_bridge_uart(int uart, int64_t t_ns, const uint8_t *data, size_t len)
 
 void domiot_bridge_wake(const char *cause, uint64_t pins, bool deep, int64_t t_ns);
 
+/* A part puts a level on an input pin, as "pin_in" does */
+void domiot_bridge_drive(int gpio, bool level);
+
+/* A message for domIOT: a printf format of the whole JSON object */
+void G_GNUC_PRINTF(1, 2) domiot_bridge_say(const char *format, ...);
+
 /* An output pin the firmware drives; sent when its level changes */
 void domiot_bridge_pin(int gpio, int level);
 

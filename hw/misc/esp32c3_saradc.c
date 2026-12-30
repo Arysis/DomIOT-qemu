@@ -10,6 +10,7 @@
 #include "hw/registerfields.h"
 #include "hw/boards.h"
 #include "hw/misc/esp32c3_saradc.h"
+#include "hw/misc/domiot_logic.h"
 #include "hw/misc/esp32c3_reg.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -41,7 +42,7 @@ static uint64_t esp32c3_saradc_read(void *opaque, hwaddr addr, unsigned int size
              r= s->int_raw_reg & s->int_ena_reg;
              break;    
         case A_APB_SARADC_1_DATA_STATUS_REG:   
-            r= s->ADC_values[s->channel1];
+            r= logic_adc(s->channel1, s->ADC_values[s->channel1]);
             if(DEBUG) printf("Read ADC 1 channel %i = %i\n",s->channel1, r);
             break; 
         case A_APB_SARADC_2_DATA_STATUS_REG:   
