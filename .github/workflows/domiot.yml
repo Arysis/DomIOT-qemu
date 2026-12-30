@@ -97,6 +97,7 @@ jobs:
           python3 tests/domiot/bridge_test.py build/qemu-system-riscv32
           python3 tests/domiot/rmt_rx_test.py build/qemu-system-riscv32
           python3 tests/domiot/ledc_test.py build/qemu-system-riscv32
+          python3 tests/domiot/c3_cycles_test.py build/qemu-system-riscv32
           python3 tests/domiot/chips_test.py build/qemu-system-riscv32 esp32c3
         env:
           DOMIOT_QEMU_ARGS: -L pc-bios
