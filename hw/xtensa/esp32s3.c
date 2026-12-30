@@ -501,6 +501,11 @@ static uint64_t esp32s3_io_read(void *opaque, hwaddr addr, unsigned int size)
 #if ESP32S3_IO_WARNING
     warn_report("[ESP32-S3] Unsupported read to $%08lx, size = %i\n", ESP32S3_IO_START_ADDR + addr, size);
 #endif
+    /* domIOT: I2C_MST_ANA_CONF0, whose BBPLL_CAL_DONE the firmware waits for when it goes
+     * back to the PLL: the calibration is over at once */
+    if (ESP32S3_IO_START_ADDR + addr == 0x6000E040) {
+        return BIT(24);
+    }
     return 0;
 }
 

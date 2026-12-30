@@ -89,6 +89,9 @@ def main():
         # qtest's clock only moves while a timer is armed: the time gate, far away
         send("run_until", t=10**15)
 
+        # An application that sets the CPU's clock waits for the PLL's calibration
+        assert q.readl(0x6000E040) >> 24 & 1
+
         part(type="hcsr04", trig=1, echo=2, echo_ns=3 * MS)
         for asked in (3 * MS, 0):
             part(type="hcsr04", trig=1, echo=2, echo_ns=asked)
