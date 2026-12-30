@@ -39,6 +39,10 @@
 */
 #define ESP32S3_PERIOD_SEL_80       0
 #define ESP32S3_PERIOD_SEL_160      1
+#define ESP32S3_PERIOD_SEL_240      2
+
+/* domIOT: pulsed when the CPU's frequency may have changed */
+#define ESP32S3_CLOCK_UPDATE_GPIO   "cpu-clk-update"
 
 
 typedef struct ESP32S3ClockState {
@@ -59,7 +63,12 @@ typedef struct ESP32S3ClockState {
     uint32_t app_cpu_addr;
     
     uint32_t sys_ext_dev_enc_dec_ctrl;
+
+    qemu_irq clk_update;
 } ESP32S3ClockState;
+
+/* The CPU's frequency, from the registers */
+uint32_t esp32s3_clock_cpu_hz(ESP32S3ClockState *s);
 
 typedef struct ESP32S3ClockClass {
     SysBusDeviceClass parent_class;

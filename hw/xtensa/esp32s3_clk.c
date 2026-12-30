@@ -46,6 +46,29 @@ static uint32_t esp32s3_clock_get_ext_dev_enc_dec_ctrl(ESP32S3ClockState *s)
     return s->sys_ext_dev_enc_dec_ctrl;
 }
 
+/* domIOT: the cycle counter runs at the frequency that the firmware reads here. pulseIn()
+ * and esp_rom_delay_us() count its cycles. */
+uint32_t esp32s3_clock_cpu_hz(ESP32S3ClockState *s)
+{
+    const uint32_t divider = FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, PRE_DIV_CNT) + 1;
+
+    switch (FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, SOC_CLK_SEL)) {
+    case ESP32S3_CLK_SEL_PLL:
+        switch (FIELD_EX32(s->cpuperconf, SYSTEM_CPU_PER_CONF, CPUPERIOD_SEL)) {
+        case ESP32S3_PERIOD_SEL_160:
+            return 160000000;
+        case ESP32S3_PERIOD_SEL_240:
+            return 240000000;
+        default:
+            return 80000000;
+        }
+    case ESP32S3_CLK_SEL_RCFAST:
+        return 17500000 / divider;
+    default:
+        return 40000000 / divider;
+    }
+}
+
 static uint64_t esp32s3_clock_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ESP32S3ClockState *s = ESP32S3_CLOCK(opaque);
@@ -94,6 +117,19 @@ static void esp32s3_clock_write(void *opaque, hwaddr addr, uint64_t value,
         case A_SYSTEM_CPU_INTR_FROM_CPU_3:
             esp32s3_write_cpu_intr(s, (addr - A_SYSTEM_CPU_INTR_FROM_CPU_0) / sizeof(uint32_t), value);
             break;
+        case A_SYSTEM_CPU_PER_CONF:
+            s->cpuperconf = value;
+            qemu_irq_pulse(s->clk_update);
+            break;
+        case A_SYSTEM_SYSCLK_CONF: {
+            /* The crystal's frequency is read-only */
+            const uint32_t fixed = R_SYSTEM_SYSCLK_CONF_CLK_XTAL_FREQ_MASK
+                                   | R_SYSTEM_SYSCLK_CONF_CLK_DIV_EN_MASK;
+
+            s->sysclk = (s->sysclk & fixed) | (value & ~fixed);
+            qemu_irq_pulse(s->clk_update);
+            break;
+        }
         case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
             s->sys_ext_dev_enc_dec_ctrl = value;
             break;
@@ -124,6 +160,8 @@ static void esp32s3_clock_reset_hold(Object *obj, ResetType type)
     s->cpuperconf = (ESP32S3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
                     (ESP32S3_FREQ_SEL_PLL_480 << R_SYSTEM_CPU_PER_CONF_PLL_FREQ_SEL_SHIFT);
 
+    qemu_irq_pulse(s->clk_update);
+
     /* Initialize the IRQs */
     s->levels = 0;
     for (int i = 0 ; i < ESP32S3_SYSTEM_CPU_INTR_COUNT; i++) {
@@ -150,6 +188,7 @@ static void esp32s3_clock_init(Object *obj)
     for (uint64_t i = 0; i < ESP32S3_SYSTEM_CPU_INTR_COUNT; i++) {
         sysbus_init_irq(sbd, &s->irqs[i]);
     }
+    qdev_init_gpio_out_named(DEVICE(sbd), &s->clk_update, ESP32S3_CLOCK_UPDATE_GPIO, 1);
 }
 
 static void esp32s3_clock_class_init(ObjectClass *klass, void *data)

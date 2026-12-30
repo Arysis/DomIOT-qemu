@@ -4,7 +4,8 @@
 QEMU runs the two cores in turns under -icount, and the clock advances during both
 turns. This script puts a loop that pulses a DS18B20's line on core 1, with core 0
 in a busy loop, and reads the longest time between two pulses: a 1-Wire slot
-bears a few microseconds, not a turn of hundreds of them.
+bears a few microseconds, not a turn of hundreds of them. The cycle counter also has to
+run at the frequency that core 0 sets on the ESP32-S3.
 
 Usage: two_cores_test.py QEMU CHIP... (esp32s3, esp32)
 Extra QEMU arguments can be given in DOMIOT_QEMU_ARGS.
@@ -21,7 +22,7 @@ import tempfile
 import time
 
 PIN = 4
-CPU_MHZ = 40                     # out of reset, both run from the crystal
+RUN_MS = 20
 MAX_GAP_US = 5
 
 # The word before the code is the address of: the GPIO registers, the pin's bit, the
@@ -43,16 +44,18 @@ PULSES = bytes.fromhex(
 #         .word 0x3FF00000;  l32r a2, .-4;  movi a3, 1;  s32i a3, a2, 0x30
 #   here: j here
 START = bytes.fromhex("0000f03f21ffff32a00132620c06ffff")
-BUSY = 13                        # where "here" is
+# The same on the ESP32-S3, but it sets the CPU's clock to 240 MHz (SYSTEM_CPU_PER_CONF)
+#         .word 0x600C0010;  l32r a2, .-4;  movi a3, 2;  s32i a3, a2, 0
+FASTER = bytes.fromhex("10000c6021ffff32a00232620006ffff")
 
 CHIPS = {
     "esp32s3": {
         "machine": "esp32s3", "code": 0x40380000,
-        "data": 0x3FCA0000, "gpio": 0x60004000, "start": BUSY,
+        "data": 0x3FCA0000, "gpio": 0x60004000, "start": FASTER, "mhz": 240,
     },
     "esp32": {
         "machine": "esp32-picsimlab", "code": 0x40080000,
-        "data": 0x3FFB0000, "gpio": 0x3FF44000, "start": 4,
+        "data": 0x3FFB0000, "gpio": 0x3FF44000, "start": START, "mhz": 40,
     },
 }
 
@@ -136,17 +139,19 @@ def longest_gap(qemu, chip, tmp):
                 time.sleep(0.1)
         gdb.write(c["data"], struct.pack("<4I", c["gpio"], 1 << PIN, 0, 0))
         gdb.write(c["code"], struct.pack("<I", c["data"]) + PULSES)
-        gdb.write(c["code"] + 0x100, START)
-        for core, pc in ((1, c["code"] + 0x100 + c["start"]), (2, c["code"] + 4)):
+        gdb.write(c["code"] + 0x100, c["start"])
+        for core, pc in ((1, c["code"] + 0x104), (2, c["code"] + 4)):
             gdb.ok(f"Hg{core}")
             gdb.ok(f"P0={struct.pack('<I', pc).hex()}")  # register 0 is the PC
-        # 20 ms of virtual time, then the machine pauses
-        bridge.write('{"msg": "run_until", "t": 20000000}\n')
+        # RUN_MS of virtual time, then the machine pauses
+        bridge.write(json.dumps({"msg": "run_until", "t": RUN_MS * 1000000}) + "\n")
         bridge.flush()
         while json.loads(bridge.readline())["msg"] != "stop":
             pass
         _, _, cycles, pulses = gdb.words(c["data"], 4)
-        return cycles, pulses
+        gdb.ok("Hg2")
+        ccount = struct.unpack("<I", bytes.fromhex(gdb.ask("p7")))[0]   # a6
+        return cycles, pulses, ccount
     finally:
         proc.kill()
         proc.wait()
@@ -156,10 +161,12 @@ def main():
     qemu, chips = sys.argv[1], sys.argv[2:]
     for chip in chips:
         with tempfile.TemporaryDirectory() as tmp:
-            cycles, pulses = longest_gap(qemu, chip, tmp)
-        gap = cycles / CPU_MHZ
+            cycles, pulses, ccount = longest_gap(qemu, chip, tmp)
+        gap = cycles / CHIPS[chip]["mhz"]
+        mhz = ccount / (RUN_MS * 1000)
         assert pulses > 1000, f"{chip}: core 1 did not run ({pulses} pulses)"
         assert gap <= MAX_GAP_US, f"{chip}: a gap of {gap:.0f} us between two pulses"
+        assert abs(mhz - CHIPS[chip]["mhz"]) < 2, f"{chip}: CCOUNT runs at {mhz:.1f} MHz"
         print(f"{chip}: at most {gap:.1f} us between {pulses} pulses, OK")
 
 

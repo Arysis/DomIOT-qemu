@@ -42,6 +42,8 @@
 #include "sysemu/blockdev.h"
 #include "sysemu/block-backend.h"
 #include "exec/exec-all.h"
+#include "exec/helper-proto.h"
+#include "hw/qdev-clock.h"
 #include "net/net.h"
 #include "elf.h"
 
@@ -249,8 +251,26 @@ static void esp32s3_cpu_stall(void* opaque, int n, int level)
 
 static void esp32s3_clk_update(void* opaque, int n, int level)
 {
+    Esp32s3SocState *s = ESP32S3_SOC(opaque);
+    uint32_t hz = esp32s3_clock_cpu_hz(&s->clock);
+
     if (!level) {
         return;
+    }
+    for (int i = 0; i < ESP32S3_CPU_COUNT; i++) {
+        CPUXtensaState *env = &s->cpu[i].env;
+
+        if (!s->cpu[i].clock || clock_get_hz(s->cpu[i].clock) == hz) {
+            continue;
+        }
+        /* CCOUNT goes on from where it is, at the new pace; wsr_ccount would forget the
+         * timers' interrupts that wait */
+        uint32_t pending = env->sregs[INTSET];
+
+        HELPER(update_ccount)(env);
+        clock_update_hz(s->cpu[i].clock, hz);
+        HELPER(wsr_ccount)(env, env->sregs[CCOUNT]);
+        qatomic_or(&env->sregs[INTSET], pending);
     }
 }
 
@@ -844,6 +864,9 @@ static void esp32s3_machine_init(MachineState *machine)
     /* System clock realization */
     {
         sysbus_realize(SYS_BUS_DEVICE(&ss->clock), &error_fatal);
+        qdev_connect_gpio_out_named(DEVICE(&ss->clock), ESP32S3_CLOCK_UPDATE_GPIO, 0,
+                                    qdev_get_gpio_in_named(DEVICE(ss),
+                                                           ESP32S3_RTC_CLK_UPDATE_GPIO, 0));
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->clock), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);
         /* Connect the IRQ lines to the interrupt matrix */
